@@ -687,7 +687,9 @@ function publicCertificate(c) {
     issuedAt: c.issuedAt || null,
     rejectedAt: c.rejectedAt || null,
     rejectReason: c.rejectReason || '',
-    verifyUrl: c.verifyUrl || '',
+    verifyUrl: c.verifyUrl || cert.verifyUrlFor(c.certNo || ''),
+    pdfUrl: c.status === 'issued' ? `/api/pdf/${encodeURIComponent(c.certNo || '')}` : '',
+    previewPublicUrl: c.status === 'issued' ? `/api/preview/${encodeURIComponent(c.certNo || '')}` : '',
     downloadUrl: c.status === 'issued' ? `/api/certificates/${c.id}/download` : '',
     previewUrl: c.status === 'issued' ? `/api/certificates/${c.id}/preview` : '',
   };
@@ -799,6 +801,39 @@ app.get('/api/certificates', adminOnly, async (req, res) => {
   }
 });
 
+/* ------------------------------------------------ PDF on demand
+ * Vercel keeps only /tmp, so a PDF built during one invocation can be gone on
+ * the next one. Instead of answering 404 ("PDF file not found") we rebuild the
+ * file from the certificate record the first time somebody downloads it.
+ */
+async function ensureCertFiles(row) {
+  const certNo = String(row.certNo || '').trim();
+  if (!certNo) throw new Error('Certificate number is missing.');
+  const pdfFile = path.join(cert.PDF_DIR, `${certNo}.pdf`);
+  const pngFile = path.join(cert.PNG_DIR, `${certNo}.png`);
+  if (fs.existsSync(pdfFile) && fs.existsSync(pngFile)) return { pdfFile, pngFile };
+
+  const built = await cert.build({
+    certNo,
+    name: row.name,
+    course: row.course,
+    provider: row.provider || row.academyName || row.academy || CONFIG.provider,
+    dateText: row.dateText || cert.formatDate(row.issuedAt || row.createdAt),
+    template: row.template || courseCatalog.templateFor(row.course || ''),
+    verifyUrl: row.verifyUrl || cert.verifyUrlFor(certNo),
+  });
+  return { pdfFile: built.pdfPath, pngFile: built.pngPath };
+}
+
+/** Shared sender so every download answers the same headers. */
+function sendPdfFile(res, file, certNo) {
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="OSHEQ-${certNo}.pdf"`);
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+  res.setHeader('Cache-Control', 'private, max-age=60');
+  res.sendFile(file);
+}
+
 /** Admin approves -> PDF + QR + email. */
 app.post('/api/certificates/:id/approve', adminOnly, async (req, res) => {
   try {
@@ -895,22 +930,65 @@ app.get('/api/certificates/:id/download', selfOrAdmin, async (req, res) => {
   }
   if (row.storage === 'cloudinary' && row.pdfUrl) return res.redirect(302, row.pdfUrl);
 
-  const file = path.join(cert.PDF_DIR, `${row.certNo}.pdf`);
-  if (!fs.existsSync(file)) return res.status(404).json({ ok: false, error: 'PDF file not found.' });
-  res.setHeader('Content-Disposition', `attachment; filename="OSHEQ-${row.certNo}.pdf"`);
-  res.type('application/pdf').sendFile(file);
+  try {
+    const { pdfFile } = await ensureCertFiles(row);
+    return sendPdfFile(res, pdfFile, row.certNo);
+  } catch (e) {
+    console.error('[download] could not build the PDF:', e && e.stack ? e.stack : e);
+    return res.status(500).json({ ok: false, error: 'Could not build the certificate PDF. Please try again.' });
+  }
 });
 
 app.get('/api/certificates/:id/preview', selfOrAdmin, async (req, res) => {
   const row = await store.findOne('certificates', { id: req.params.id });
   if (!row) return res.status(404).json({ ok: false, error: 'Certificate not found.' });
   if (row.storage === 'cloudinary' && row.previewUrl) return res.redirect(302, row.previewUrl);
-  const png = path.join(cert.PNG_DIR, `${row.certNo}.png`);
-  if (!fs.existsSync(png)) return res.status(404).json({ ok: false, error: 'Preview is not available.' });
-  res.type('image/png').sendFile(png);
+  try {
+    const { pngFile } = await ensureCertFiles(row);
+    return res.type('image/png').sendFile(pngFile);
+  } catch (e) {
+    console.error('[preview] could not build the PNG:', e && e.stack ? e.stack : e);
+    return res.status(500).json({ ok: false, error: 'Preview is not available right now.' });
+  }
 });
 
 /** Public verification by certificate number. */
+/* ------------------------------------------- public PDF / preview by number
+ * The verify page (what the QR opens) links here, so a scanned certificate can
+ * be downloaded without a login. Only issued certificates are served.
+ */
+app.get('/api/pdf/:certNo', async (req, res) => {
+  try {
+    const certNo = String(req.params.certNo || '').replace(/\.pdf$/i, '').trim();
+    const row = await store.findOne('certificates', { certNo });
+    if (!row || row.status !== 'issued') {
+      return res.status(404).json({ ok: false, error: 'This certificate is not available.' });
+    }
+    if (row.storage === 'cloudinary' && row.pdfUrl) return res.redirect(302, row.pdfUrl);
+    const { pdfFile } = await ensureCertFiles(row);
+    return sendPdfFile(res, pdfFile, certNo);
+  } catch (e) {
+    console.error('[pdf]', e && e.stack ? e.stack : e);
+    res.status(500).json({ ok: false, error: 'Could not build the certificate PDF.' });
+  }
+});
+
+app.get('/api/preview/:certNo', async (req, res) => {
+  try {
+    const certNo = String(req.params.certNo || '').replace(/\.png$/i, '').trim();
+    const row = await store.findOne('certificates', { certNo });
+    if (!row || row.status !== 'issued') {
+      return res.status(404).json({ ok: false, error: 'This certificate is not available.' });
+    }
+    if (row.storage === 'cloudinary' && row.previewUrl) return res.redirect(302, row.previewUrl);
+    const { pngFile } = await ensureCertFiles(row);
+    return res.type('image/png').sendFile(pngFile);
+  } catch (e) {
+    console.error('[preview-public]', e && e.stack ? e.stack : e);
+    res.status(500).json({ ok: false, error: 'Preview is not available.' });
+  }
+});
+
 /* Alias used by the Vercel verify function and by QR deep links:
    GET /api/verify/<certNo> -> same JSON as /api/verify?certNo=<certNo> */
 app.get('/api/verify/:certNo', async (req, res, next) => {
