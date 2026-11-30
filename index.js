@@ -142,6 +142,27 @@ app.use(express.urlencoded({ extended: true }));
 
 app.use('/assets', express.static(path.join(__dirname, 'assets'), { maxAge: '7d' }));
 
+/* ------------------------------------------------ boot before any route
+ * store.init() (Mongo connect + indexes) and loadConfig() used to be kicked
+ * off after the routes were registered. On a serverless cold start the first
+ * request therefore hit the handlers while the store was still uninitialised,
+ * which surfaced as a bare 500. Now every request waits for boot() once, and
+ * a failure is reported as 503 with a readable reason instead of a 500.
+ */
+app.use((req, res, next) => {
+  boot()
+    .then(() => next())
+    .catch((e) => {
+      console.error('[boot] failed:', e && e.stack ? e.stack : e);
+      res.status(503).json({
+        ok: false,
+        error: 'The API could not reach its database. Check MONGO_URI and the Atlas IP whitelist.',
+        detail: String((e && e.message) || e),
+      });
+    });
+});
+
+
 /* ------------------------------------------------------------------ utils */
 const backendBase = (req) => envApiUrl || (envBaseDomain || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
 const siteBase = () => envBaseDomain || backendBase({ protocol: 'http', get: () => process.env.HOST || 'localhost:5000' });
@@ -1185,6 +1206,34 @@ app.get('/', (req, res) => {
 app.get('/health', (req, res) => res.redirect(302, '/api/health'));
 app.get('/favicon.ico', (req, res) => res.status(204).end());
 
+/* The register / login endpoints only accept POST. Opening them in a browser
+ * (a GET) used to answer {"error":"Not found"} and looked like a broken route.
+ */
+[['/api/register', 'POST /api/register'], ['/api/login', 'POST /api/login'],
+ ['/api/admin/login', 'POST /api/admin/login'], ['/api/atp/apply', 'POST /api/atp/apply'],
+ ['/api/registration-status', 'POST /api/registration-status']]
+  .forEach(([p, use]) => {
+    app.get(p, (req, res) => res.status(405).json({
+      ok: false,
+      error: 'This endpoint accepts POST only. Open the website to use the form.',
+      use,
+      website: siteBase(),
+    }));
+  });
+
+/* Any thrown error becomes readable JSON (and a logged stack) instead of a
+ * bare 500 with no message.
+ */
+app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
+  console.error('[error]', req.method, req.originalUrl, err && err.stack ? err.stack : err);
+  if (res.headersSent) return;
+  res.status(err && err.status ? err.status : 500).json({
+    ok: false,
+    error: (err && err.message) || 'Unexpected server error.',
+    path: req.originalUrl,
+  });
+});
+
 app.use((req, res) => res.status(404).json({ ok: false, error: 'Not found', path: req.originalUrl }));
 
 /* ------------------------------------------------------------- boot */
@@ -1197,7 +1246,6 @@ function boot() {
   if (!BOOT) BOOT = store.init().catch(() => {}).then(() => loadConfig());
   return BOOT;
 }
-app.use((req, res, next) => { boot().then(() => next()).catch(() => next()); });
 
 if (process.env.VERCEL) {
   /* nothing to listen to — Vercel calls module.exports(app) */
