@@ -1153,6 +1153,38 @@ app.get('/api/qr/:certNo', async (req, res) => {
   }
 });
 
+/* ------------------------------------------------------------ root page
+ * Everything below lives under /api/... or /verify/... — opening the bare
+ * API host used to answer {"ok":false,"error":"Not found","path":"/"}.
+ * This small card tells you at a glance that the deployment is alive and
+ * where the real endpoints are.
+ */
+app.get('/', (req, res) => {
+  res.json({
+    ok: true,
+    service: 'OSHEQ API',
+    status: 'running',
+    message: 'This is an API host, not a website. Open the website for the UI.',
+    website: siteBase(),
+    store: store.mode,
+    endpoints: {
+      health: '/api/health',
+      courses: '/api/courses',
+      config: '/api/config',
+      register: 'POST /api/register',
+      login: 'POST /api/login',
+      adminLogin: 'POST /api/admin/login',
+      verifyByNumber: '/api/verify/<certNo>',
+      verifyPage: '/verify/<certNo>',
+      qrImage: '/api/qr/<certNo>',
+    },
+  });
+});
+
+/* Some hosts probe /health instead of /api/health. */
+app.get('/health', (req, res) => res.redirect(302, '/api/health'));
+app.get('/favicon.ico', (req, res) => res.status(204).end());
+
 app.use((req, res) => res.status(404).json({ ok: false, error: 'Not found', path: req.originalUrl }));
 
 /* ------------------------------------------------------------- boot */
