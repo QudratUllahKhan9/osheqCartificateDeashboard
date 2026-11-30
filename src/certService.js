@@ -53,11 +53,11 @@ function verifyHtml(c, { backendBase }) {
   const bg = tplKey === 'oshas' ? `/assets/oshas-bg.jpg` : `/assets/bg_clean2.jpg`;
   /* 1.pdf (OSHAS) ke serif positions/colors; warna OSHEQ ka green design. */
   const TPL_CSS = tplKey === 'oshas'
-    ? `.f.name{top:37.4%;font-family:'Liberation Serif',Georgia,'Times New Roman',serif;font-weight:700;color:#3C6465;font-size:4.9cqw}
-  .f.course{top:54.4%;font-family:'Liberation Serif',Georgia,serif;color:#3C6465;font-weight:400;font-size:2.3cqw}
-  .f.provider{top:62.0%;font-family:Montserrat,'Segoe UI',sans-serif;font-weight:600;color:#2D322F;font-size:2.7cqw}
-  .f.dated{top:67.6%;font-family:Montserrat,'Segoe UI',sans-serif;font-weight:500;color:#506967;font-size:1.95cqw}
-  .f.certno{top:71.9%;font-family:Montserrat,'Segoe UI',sans-serif;font-weight:500;color:#506967;font-size:1.95cqw}`
+    ? `.f.name{top:37.4%;font-family:'Liberation Serif',Georgia,'Times New Roman',serif;font-weight:700;color:#15986A;font-size:4.9cqw}
+  .f.course{top:54.4%;font-family:'Liberation Serif',Georgia,serif;color:#15986A;font-weight:400;font-size:2.3cqw}
+  .f.provider{top:62.0%;font-family:'Liberation Serif',Georgia,serif;font-weight:700;color:#000000;font-size:2.7cqw}
+  .f.dated{top:67.6%;font-family:'Liberation Serif',Georgia,serif;font-weight:400;color:#000000;font-size:1.95cqw}
+  .f.certno{top:71.9%;font-family:'Liberation Serif',Georgia,serif;font-weight:400;color:#000000;font-size:1.95cqw}`
     : `.f.name{top:39.52%;font-family:'EB Garamond',Georgia,serif;font-weight:700;color:#15986A;font-size:4.82cqw}
   .f.course{top:54.94%;font-family:Montserrat,'Segoe UI',sans-serif;font-weight:600;font-size:2.35cqw}
   .f.provider{top:62.87%;font-family:Montserrat,'Segoe UI',sans-serif;font-weight:600;font-size:2.73cqw}
@@ -95,7 +95,7 @@ function verifyHtml(c, { backendBase }) {
 </style></head><body>
 <div class="wrap">
   <div class="bar">
-    <span class="badge">✓ Verified certificate</span>
+    <span class="badge">&#10003; VERIFIED CERTIFICATE</span>
     <div class="actions">
       <a class="btn primary" href="${pdf}" target="_blank" rel="noopener">Download PDF</a>
       <a class="btn" href="${png}" target="_blank" rel="noopener">Open image</a>
@@ -124,8 +124,9 @@ function notFoundHtml(id) {
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Certificate not found</title><style>body{font-family:Segoe UI,Arial,sans-serif;background:#eef2ef;display:grid;place-items:center;height:100vh;margin:0}
 .c{background:#fff;padding:32px;border-radius:14px;box-shadow:0 10px 30px rgba(0,0,0,.08);text-align:center;max-width:420px}
-h1{color:#b4232a;margin:0 0 8px;font-size:20px}p{color:#556;margin:0}</style></head><body>
-<div class="c"><h1>Certificate not found</h1><p>Is number ka koi certificate record not found: <b>${esc(id)}</b></p></div></body></html>`;
+h1{color:#b4232a;margin:0 0 8px;font-size:20px}p{color:#556;margin:0}.bad{display:inline-block;background:#fdecec;color:#b4232a;border:1px solid #f3c2c2;font:800 14px/1 'Segoe UI',Arial,sans-serif;letter-spacing:.09em;padding:10px 18px;border-radius:999px;margin-bottom:16px}
+</style></head><body>
+<div class="c"><div class="bad">&#10007; NOT VERIFIED</div><h1>Certificate not found</h1><p>Is number ka koi certificate record not found: <b>${esc(id)}</b></p></div></body></html>`;
 }
 
 module.exports = { build, qrFor, verifyUrlFor, formatDate, verifyHtml, notFoundHtml, PDF_DIR, PNG_DIR, WORK };

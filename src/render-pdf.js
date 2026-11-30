@@ -89,11 +89,13 @@ const TEMPLATES = {
     /* Uploaded image design: teal artwork, serif name, sans meta lines.
        Baselines taken from the image bands (1024 px tall -> x0.8222 pt). */
     fields: [
-      { key: 'name',     baseline: 333.50, size: 30.00, font: 'serifBold',    color: '#3C6465', maxW: 470, min: 14 },
-      { key: 'course',   baseline: 468.00, size: 14.60, font: 'serifRegular', color: '#3C6465', maxW: 470, min: 9 },
-      { key: 'provider', baseline: 533.00, size: 17.60, font: 'serifBold',    color: '#1F2A2E', maxW: 450, min: 10 },
-      { key: 'dated',    baseline: 577.00, size: 12.60, font: 'serifRegular',  color: '#3F5A5C', maxW: 450, min: 8, prefix: 'DATED: ' },
-      { key: 'certno',   baseline: 613.50, size: 12.60, font: 'serifRegular',  color: '#3F5A5C', maxW: 450, min: 8, prefix: 'CERTIFICATE NO: ' },
+      /* Layout = image 2 (same bands), COLOURS = certificate 1 (OSHEQ green):
+         name green #15986A, every meta line plain black. */
+      { key: 'name',     baseline: 333.50, size: 30.00, font: 'serifBold',    color: '#15986A', maxW: 470, min: 14 },
+      { key: 'course',   baseline: 468.00, size: 14.60, font: 'serifRegular', color: '#15986A', maxW: 470, min: 9 },
+      { key: 'provider', baseline: 533.00, size: 17.60, font: 'serifBold',    color: '#000000', maxW: 450, min: 10 },
+      { key: 'dated',    baseline: 577.00, size: 12.60, font: 'serifRegular',  color: '#000000', maxW: 450, min: 8, prefix: 'DATED: ' },
+      { key: 'certno',   baseline: 613.50, size: 12.60, font: 'serifRegular',  color: '#000000', maxW: 450, min: 8, prefix: 'CERTIFICATE NO: ' },
     ],
     /* Image design me name ke neeche ek patli horizontal line hoti hai. */
     rule: { x1: 0.080, x2: 0.920, top: 345.30, thickness: 0.9, color: '#8A9B99' },
