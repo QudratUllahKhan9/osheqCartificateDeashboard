@@ -1,0 +1,1131 @@
+/**
+ * OSHEQ unified API
+ * ---------------------------------------------------------------
+ * One backend for the public site and the admin dashboard.
+ *
+ *  1. Public registration  : name, DOB, email, course  -> status "pending"
+ *  2. Admin approval       : random password, bcrypt hash, email to the
+ *                            same address that registered
+ *  3. Student login        : JWT (role "student")
+ *  4. Certificate request  : prefilled with name / course / email / DOB
+ *  5. Admin approval       : PDF generated, QR verify link, email sent
+ *  6. My applications      : status + download link for every request
+ *  7. Admin CRUD           : academies + students (registrations)
+ *
+ * Data layer : Mongo (MONGO_URI) or data/db.json  — see src/store.js
+ * PDF engine : pure JS (pdf-lib + pureimage)      — see src/render-pdf.js
+ */
+require('dotenv').config();
+const express = require('express');
+const cors = require('cors');
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+const bcrypt = require('bcryptjs');
+
+const store = require('./src/store');
+const mailer = require('./src/mailer');
+const cert = require('./src/certService');
+const courseCatalog = require('./src/courses');
+const cloud = require('./src/cloudinary');
+const { sign, adminOnly, studentOnly, selfOrAdmin } = require('./src/auth');
+
+const app = express();
+app.set('trust proxy', 1);
+
+/* ----------------------------------------------------------- YOUR DOMAIN
+ * One place for every public URL. Set these in backend/.env:
+ *
+ *   BASE_DOMAIN=https://oshas.us        <- your website (no trailing slash)
+ *   API_URL=https://oshas.us            <- where THIS api is reachable
+ *   VERIFY_BASE_URL=                    <- optional, default: <BASE_DOMAIN>/verify
+ *
+ * QR codes, verify links, download links and email links are all built from
+ * here, and CORS accepts BASE_DOMAIN automatically. Nothing is hardcoded.
+ */
+const trimSlash = (v) => String(v || '').trim().replace(/\/+$/, '');
+const envBaseDomain = trimSlash(process.env.BASE_DOMAIN || process.env.PUBLIC_SITE_URL);
+const envApiUrl = trimSlash(process.env.API_URL || process.env.BACKEND_BASE_URL);
+
+/* ------------------------------------------------------------------ CORS
+ * Must be registered BEFORE body parsers and routes, so that the OPTIONS
+ * preflight is answered even when the request carries no body.
+ *
+ * Allowed by default:
+ *   - anything in CORS_ORIGINS (comma separated)
+ *   - any localhost / 127.0.0.1 / LAN IP on any port  (CRA jumps 3000 -> 3001)
+ *   - *.vercel.app / *.netlify.app / *.onrender.com deployments
+ *   - everything, when ALLOW_ALL_ORIGINS=true
+ */
+const CORS_ORIGINS = [
+  ...(process.env.CORS_ORIGINS || '').split(','),
+  envBaseDomain,
+  envApiUrl,
+].map(s => trimSlash(s)).filter(Boolean);
+
+const LOCAL_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(:\d{1,5})?$/i;
+const HOSTED_ORIGIN = /^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.(vercel\.app|netlify\.app|onrender\.com|railway\.app)$/i;
+
+function originAllowed(origin) {
+  if (!origin) return true;                                   // curl / same-origin
+  if (String(process.env.ALLOW_ALL_ORIGINS || '').toLowerCase() === 'true') return true;
+  const o = String(origin).replace(/\/+$/, '');
+  if (CORS_ORIGINS.includes(o)) return true;
+  // same host, any scheme (http://oshas.us vs https://oshas.us behind a proxy)
+  try {
+    if (envBaseDomain && new URL(o).host === new URL(envBaseDomain).host) return true;
+  } catch (_) {}
+  if (LOCAL_ORIGIN.test(o)) return true;
+  if (HOSTED_ORIGIN.test(o)) return true;
+  return false;
+}
+
+const corsOptions = {
+  origin(origin, cb) {
+    const ok = originAllowed(origin);
+    if (!ok) console.warn('[cors] blocked origin:', origin, '| allowed:', CORS_ORIGINS.join(', ') || '(only localhost/LAN)');
+    cb(null, ok);
+  },
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-admin-key', 'Accept', 'Origin', 'X-Requested-With'],
+  exposedHeaders: ['Content-Disposition'],
+  credentials: true,
+  maxAge: 86400,
+  optionsSuccessStatus: 204,
+};
+
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));   // explicit preflight for every path
+
+/* --------------------------------------------------------------- GZIP
+ * JSON list payloads were 150-250 KB uncompressed; gzip takes them under
+ * ~20 KB so the admin panel paints immediately on a phone or slow link.
+ * Implemented with node's zlib so there is no extra dependency to install.
+ */
+const zlib = require('zlib');
+app.use((req, res, next) => {
+  if (!/\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) return next();
+  const json = res.json.bind(res);
+  res.json = (body) => {
+    let buf;
+    try { buf = Buffer.from(JSON.stringify(body)); } catch (_) { return json(body); }
+    if (buf.length < 1024) return json(body);
+    let gz;
+    try { gz = zlib.gzipSync(buf, { level: 6 }); } catch (_) { return json(body); }
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.setHeader('Content-Length', gz.length);
+    return res.end(gz);
+  };
+  return next();
+});
+
+/* --------------------------------------------- list-view field projections
+ * Only the columns the tables actually render travel from Mongo to Node.
+ */
+const REG_PROJECTION = {
+  _id: 0, id: 1, name: 1, email: 1, dob: 1, course: 1, type: 1, academy: 1,
+  phone: 1, status: 1, createdAt: 1, approvedAt: 1, rejectedAt: 1,
+  rejectReason: 1, emailsSent: 1, passwordHash: 1, certificateGroup: 1,
+};
+const CERT_PROJECTION = {
+  _id: 0, id: 1, certNo: 1, name: 1, studentEmail: 1, course: 1, template: 1,
+  dob: 1, accountType: 1, academyName: 1, academy: 1, status: 1, createdAt: 1,
+  issuedAt: 1, rejectedAt: 1, rejectReason: 1, verifyUrl: 1, storage: 1, pdfUrl: 1,
+};
+const REG_SEARCH_FIELDS = ['name', 'email', 'course', 'academy', 'phone'];
+const CERT_SEARCH_FIELDS = ['name', 'studentEmail', 'course', 'certNo', 'academyName'];
+
+app.use(express.json({ limit: '4mb' }));
+app.use(express.urlencoded({ extended: true }));
+
+app.use('/assets', express.static(path.join(__dirname, 'assets'), { maxAge: '7d' }));
+
+/* ------------------------------------------------------------------ utils */
+const backendBase = (req) => envApiUrl || (envBaseDomain || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
+const siteBase = () => envBaseDomain || backendBase({ protocol: 'http', get: () => process.env.HOST || 'localhost:5000' });
+/** Public verification page, e.g. https://oshas.us/verify/130192 */
+const verifyBase = () => trimSlash(process.env.VERIFY_BASE_URL) || `${siteBase()}/verify`;
+const verifyLink = (certNo) => `${verifyBase()}/${encodeURIComponent(certNo)}`;
+/* Provider line on the certificate — admin editable at runtime and persisted,
+   so changing it in Settings never keeps showing the old name. */
+let CONFIG = { provider: (process.env.CERT_PROVIDER || 'Safety Solution Pvt Ltd.').trim() };
+const CONFIG_ID = 'app';
+const provider = () => (CONFIG.provider || '').trim() || 'Safety Solution Pvt Ltd.';
+const PROVIDER = provider;
+
+async function loadConfig() {
+  try {
+    const row = await store.findOne('settings', { id: CONFIG_ID });
+    if (row) {
+      if (row.provider != null && String(row.provider).trim()) CONFIG.provider = String(row.provider).trim();
+      if (row.courseDefault) CONFIG.courseDefault = String(row.courseDefault).trim();
+    }
+  } catch (_) {}
+}
+const clean = (v) => String(v == null ? '' : v).trim();
+const lower = (v) => clean(v).toLowerCase();
+/** Admin gate: every new registration waits for an admin decision. */
+const isEmail = (v) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(v || ''));
+
+/** 2026-04-19 style ISO day, accepting dd/mm/yyyy too. */
+function normaliseDob(input) {
+  const s = clean(input);
+  if (!s) return '';
+  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  m = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+  if (m) return `${m[3]}-${String(m[2]).padStart(2, '0')}-${String(m[1]).padStart(2, '0')}`;
+  const d = new Date(s);
+  if (!Number.isNaN(d.getTime())) return d.toISOString().slice(0, 10);
+  return '';
+}
+
+const randomPassword = () =>
+  'Osh' + crypto.randomBytes(3).toString('hex').toUpperCase() + crypto.randomBytes(2).toString('hex') + '!';
+
+/** Public shape of a registration — never leaks the hash. */
+const publicRegistration = (r) => ({
+  id: r.id,
+  name: r.name,
+  email: r.email,
+  dob: r.dob || '',
+  course: r.course || '',
+  template: courseCatalog.templateFor(r.course || ''),
+  type: r.type || 'student',
+  academy: r.academy || '',
+  phone: r.phone || '',
+  status: r.status || 'pending',
+  createdAt: r.createdAt,
+  approvedAt: r.approvedAt || null,
+  rejectedAt: r.rejectedAt || null,
+  rejectReason: r.rejectReason || '',
+  emailsSent: r.emailsSent || 0,
+  hasPassword: Boolean(r.passwordHash),
+});
+
+/* --------------------------------------------------------------- health */
+app.get('/api/health', (req, res) => res.json({
+    provider: provider(),
+    baseDomain: siteBase(),
+    apiUrl: backendBase(req),
+    verifyBase: verifyBase(),
+  ok: true,
+  uptime: Math.round(process.uptime()),
+  store: store.mode,
+  mailer: mailer.configured() ? 'smtp' : 'outbox',
+  renderer: 'pure-js',
+  cloudinary: cloud.isConfigured(),
+  cors: {
+    requested: CORS_ORIGINS,
+    allowAll: String(process.env.ALLOW_ALL_ORIGINS || '').toLowerCase() === 'true',
+    localhostAnyPort: true,
+  },
+  version: '5.0.1',
+}));
+
+/* CORS smoke test — open /api/cors-check in the browser to see what the API thinks. */
+app.get('/api/cors-check', (req, res) => res.json({
+  ok: true,
+  origin: req.get('origin') || '(none)',
+  allowed: originAllowed(req.get('origin')),
+  allowOriginHeader: res.getHeader('Access-Control-Allow-Origin') || '(none)',
+  configured: CORS_ORIGINS,
+}));
+
+/* =====================================================================
+   1. PUBLIC REGISTRATION
+   ===================================================================== */
+async function registerHandler(req, res) {
+  try {
+    const body = req.body || {};
+    const name = clean(body.name);
+    const email = lower(body.email);
+    const course = clean(body.course);
+    const dob = normaliseDob(body.dob);
+    const academy = clean(body.academy);
+    const phone = clean(body.phone);
+    /* Do tarah ke account: student (certificate) aur academy (ATP / training
+       provider). Login page par bhi yehi type chuna jata hai. */
+    const type = (clean(body.type || body.role) || 'student').toLowerCase() === 'academy' ? 'academy' : 'student';
+
+    if (!name) return res.status(400).json({ ok: false, error: 'Name is required.' });
+    if (!isEmail(email)) return res.status(400).json({ ok: false, error: 'Enter a valid email address.' });
+    if (!course) return res.status(400).json({ ok: false, error: 'Select a course.' });
+    if (!dob) return res.status(400).json({ ok: false, error: 'Date of birth is required (YYYY-MM-DD).' });
+
+    const existing = (await store.find('registrations', { email })).filter(r => (r.type || 'student') === type);
+    if (existing.some(r => r.status === 'approved')) {
+      return res.status(409).json({ ok: false, error: 'This email already has an approved account — sign in.', status: 'approved' });
+    }
+    if (existing.some(r => r.status === 'pending')) {
+      return res.status(409).json({ ok: false, error: 'An application for this email is already pending with the admin.', status: 'pending' });
+    }
+
+    /* Har naya registration PENDING hota hai. Sirf admin approve karta hai,
+       aur approve hone par hi password usi email par jata hai. */
+    const row = await store.insert('registrations', {
+      name, email, course, dob, academy, phone,
+      type,
+      courseGroup: courseCatalog.groupKeyFor(course),
+      courseGroupName: courseCatalog.groupNameFor(course),
+      status: 'pending',
+      passwordHash: null,
+      approvedAt: null,
+      rejectedAt: null,
+      rejectReason: '',
+      mustChangePassword: false,
+      source: clean(body.source) || 'website',
+    });
+
+    console.log('[register] pending', email, course);
+
+    mailer.safeSend({
+      to: email,
+      subject: 'OSHEQ registration received - pending approval',
+      text: `Hello ${name},\n\nYour registration has been submitted and is waiting for admin approval.\nCourse: ${course}\n\nOnce approved, the login password arrives on this email.\n\n- OSHEQ Certification`,
+      html: `<p>Hello <b>${name}</b>,</p><p>Your registration has been submitted and is waiting for <b>admin approval</b>.</p><p><b>Course:</b> ${course}</p><p>Once approved, the login password arrives on this email.</p>`,
+    }).catch(() => {});
+
+    res.json({
+      ok: true,
+      status: 'pending',
+      autoApproved: false,
+      token: null,
+      message: 'Registration submitted. The admin will review it and the password will arrive on this email.',
+      registration: publicRegistration(row),
+    });
+  } catch (e) {
+    console.error('[register]', e);
+    res.status(500).json({ ok: false, error: 'Could not save the registration.' });
+  }
+}
+
+app.post('/api/register', registerHandler);
+
+/* Courses — ek hi source of truth. Har course ka apna certificate template
+   hota hai (First Aid = purana OSHEQ design, baqi = naya OSHAS design). */
+const COURSES = courseCatalog.courseNames();
+
+app.get('/api/courses', (req, res) => {
+  /* ?group=firstaid|other -> sirf usi bucket ke courses (login ke baad UI + API dono). */
+  const bucket = String(req.query.group || '').toLowerCase();
+  const groups = (bucket === 'firstaid' || bucket === 'other')
+    ? courseCatalog.forGroup(bucket)
+    : courseCatalog.grouped();
+  res.json({
+    ok: true,
+    courses: groups.flatMap(g => g.courses),
+    groups,
+    group: bucket || '',
+    templates: { osheq: 'First Aid design', oshas: 'Standard design' },
+    defaultTemplate: 'oshas',
+  });
+});
+
+/* legacy alias used by the older ATP page */
+app.post('/api/atp/apply', async (req, res) => {
+  req.body = {
+    ...req.body,
+    course: clean(req.body.course) || 'OSHA 30-Hour General Industry',
+    dob: req.body.dob || req.body.dateOfBirth || '1990-01-01',
+    academy: clean(req.body.academy || req.body.organization),
+  };
+  return registerHandler(req, res);
+});
+
+/* Public status lookup — lets the login page show Pending / Rejected without
+   a password. Only status fields are returned, never the hash. */
+app.post('/api/registration-status', async (req, res) => {
+  try {
+    const email = lower(req.body && req.body.email);
+    if (!isEmail(email)) return res.status(400).json({ ok: false, error: 'Enter a valid email address.' });
+    const row = await store.findOne('registrations', { email });
+    if (!row) return res.json({ ok: true, found: false, status: 'none', error: 'No registration found for this email.' });
+    res.json({
+      ok: true,
+      found: true,
+      status: row.status || 'pending',
+      reason: row.rejectReason || '',
+      name: row.name || '',
+      course: row.course || '',
+      createdAt: row.createdAt || null,
+      approvedAt: row.approvedAt || null,
+      rejectedAt: row.rejectedAt || null,
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: 'Status check fail hua.' });
+  }
+});
+
+/* =====================================================================
+   2. ADMIN AUTH
+   ===================================================================== */
+app.post('/api/admin/login', async (req, res) => {
+  try {
+    const email = lower(req.body && req.body.email);
+    const password = String((req.body && req.body.password) || '');
+    const envEmail = lower(process.env.ADMIN_EMAIL || 'admin@osheq.us');
+    const envPass = process.env.ADMIN_PASSWORD || process.env.ADMIN_KEY || 'osheq-admin-2026';
+
+    const byEmail = email ? email === envEmail : true;
+    const passOk = password === envPass;
+    if (!byEmail || !passOk) {
+      return res.status(401).json({ ok: false, error: 'Admin email or password is incorrect.' });
+    }
+    res.json({
+      ok: true,
+      token: sign({ role: 'admin', email: envEmail }),
+      admin: { email: envEmail, name: 'Administrator' },
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: 'Sign-in failed.' });
+  }
+});
+
+/* =====================================================================
+   3. ADMIN — registrations (students)
+   ===================================================================== */
+app.get('/api/registrations', adminOnly, async (req, res) => {
+  try {
+    const filter = {};
+    if (req.query.status) filter.status = String(req.query.status);
+    const wantType = String((req.query && req.query.type) || '').toLowerCase();
+    if (wantType) filter.type = wantType;
+
+    const [page, counts] = await Promise.all([
+      store.findPage('registrations', filter, {
+        page: req.query.page,
+        limit: req.query.limit,
+        search: req.query.q,
+        searchFields: REG_SEARCH_FIELDS,
+        projection: REG_PROJECTION,
+      }),
+      store.countsBy('registrations', wantType ? { type: wantType } : {}, 'status'),
+    ]);
+
+    res.json({
+      ok: true,
+      registrations: page.rows.map(publicRegistration),
+      total: page.total,
+      page: page.page,
+      pages: page.pages,
+      limit: page.limit,
+      counts: {
+        pending: counts.pending || 0,
+        approved: counts.approved || 0,
+        rejected: counts.rejected || 0,
+        all: counts.all || 0,
+      },
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.get('/api/registrations/:id', adminOnly, async (req, res) => {
+  const row = await store.findOne('registrations', { id: req.params.id });
+  if (!row) return res.status(404).json({ ok: false, error: 'Student not found.' });
+  const certs = await store.find('certificates', { registrationId: row.id });
+  res.json({ ok: true, registration: publicRegistration(row), certificates: certs });
+});
+
+app.put('/api/registrations/:id', adminOnly, async (req, res) => {
+  const patch = {};
+  for (const k of ['name', 'course', 'academy', 'phone']) if (req.body[k] !== undefined) patch[k] = clean(req.body[k]);
+  if (req.body.email !== undefined) {
+    if (!isEmail(req.body.email)) return res.status(400).json({ ok: false, error: 'Email is not valid.' });
+    patch.email = lower(req.body.email);
+  }
+  if (req.body.dob !== undefined) {
+    const dob = normaliseDob(req.body.dob);
+    if (!dob) return res.status(400).json({ ok: false, error: 'Date of birth is not valid.' });
+    patch.dob = dob;
+  }
+  const row = await store.update('registrations', { id: req.params.id }, patch);
+  if (!row) return res.status(404).json({ ok: false, error: 'Student not found.' });
+  res.json({ ok: true, registration: publicRegistration(row) });
+});
+
+app.delete('/api/registrations/:id', adminOnly, async (req, res) => {
+  const n = await store.remove('registrations', { id: req.params.id });
+  if (!n) return res.status(404).json({ ok: false, error: 'Student not found.' });
+  await store.remove('certificates', { registrationId: req.params.id });
+  res.json({ ok: true });
+});
+
+/* ------------------------------------------------- approve / reject */
+app.post('/api/registrations/:id/approve', adminOnly, async (req, res) => {
+  try {
+    const row = await store.findOne('registrations', { id: req.params.id });
+    if (!row) return res.status(404).json({ ok: false, error: 'Registration not found.' });
+    if (row.status === 'approved') return res.status(409).json({ ok: false, error: 'This registration is already approved.' });
+
+    const password = clean(req.body && req.body.password) || randomPassword();
+    if (password.length < 8) return res.status(400).json({ ok: false, error: 'Password kam az kam 8 characters ka ho.' });
+    const passwordHash = await bcrypt.hash(password, 10);
+
+    const updated = await store.update('registrations', { id: row.id }, {
+      status: 'approved',
+      approvedAt: new Date().toISOString(),
+      passwordHash,
+      mustChangePassword: true,
+      rejectReason: '',
+    });
+
+    const loginUrl = `${siteBase()}/login`;
+    const msg = mailer.credentialsEmail({
+      name: updated.name, course: updated.course, email: updated.email, password, loginUrl,
+    });
+    const mail = await mailer.safeSend({ to: updated.email, ...msg });
+
+    console.log('[approve]', updated.email, '| mail:', mail.delivered ? 'sent' : 'outbox');
+    res.json({
+      ok: true,
+      registration: publicRegistration(updated),
+      credentials: { email: updated.email, password, loginUrl },
+      mail,
+    });
+  } catch (e) {
+    console.error('[approve]', e);
+    res.status(500).json({ ok: false, error: 'Approve fail hua: ' + e.message });
+  }
+});
+
+app.post('/api/registrations/:id/reject', adminOnly, async (req, res) => {
+  const reason = clean(req.body && req.body.reason);
+  const row = await store.update('registrations', { id: req.params.id }, {
+    status: 'rejected', rejectedAt: new Date().toISOString(), rejectReason: reason,
+  });
+  if (!row) return res.status(404).json({ ok: false, error: 'Registration not found.' });
+
+  const mail = await mailer.safeSend({
+    to: row.email, ...mailer.rejectedEmail({ name: row.name, email: row.email, reason }),
+  });
+  res.json({ ok: true, registration: publicRegistration(row), mail });
+});
+
+/* =====================================================================
+   4. STUDENT AUTH
+   ===================================================================== */
+app.post('/api/login', async (req, res) => {
+  try {
+    const email = lower(req.body && req.body.email);
+    const password = String((req.body && req.body.password) || '');
+    if (!email || !password) return res.status(400).json({ ok: false, error: 'Enter both email and password.' });
+
+    const role = (String((req.body && (req.body.type || req.body.role)) || 'student').toLowerCase()) === 'academy'
+      ? 'academy' : 'student';
+    const all = await store.find('registrations', { email });
+    const row = all.find(r => (r.type || 'student') === role) || all[0];
+    if (!row) return res.status(401).json({ ok: false, error: 'No account found for this email.' });
+    if ((row.type || 'student') !== role) {
+      return res.status(403).json({
+        ok: false, status: 'wrong-type',
+        error: role === 'academy'
+          ? 'This email belongs to a Student account. Use the student sign-in page.'
+          : 'This email belongs to an Academy account. Sign in from the ATP portal.',
+      });
+    }
+
+    if (row.status === 'pending') {
+      return res.status(403).json({
+        ok: false, status: 'pending',
+        error: 'Your application is still waiting for admin approval. The password is emailed once it is approved.',
+      });
+    }
+    if (row.status === 'rejected') {
+      return res.status(403).json({
+        ok: false, status: 'rejected',
+        error: 'Your application was rejected by an admin.' + (row.rejectReason ? ` Wajah: ${row.rejectReason}` : ''),
+      });
+    }
+    if (row.status !== 'approved' || !row.passwordHash) {
+      return res.status(403).json({ ok: false, status: row.status || 'unknown', error: 'This account is not approved.' });
+    }
+    const ok = await bcrypt.compare(password, row.passwordHash);
+    if (!ok) return res.status(401).json({ ok: false, error: 'Wrong email or password.' });
+
+    const token = sign({
+      role: 'student', sub: row.id, email: row.email, name: row.name, course: row.course,
+    });
+    res.json({
+      ok: true, token, type: row.type || 'student',
+      user: { id: row.id, name: row.name, email: row.email, course: row.course, dob: row.dob,
+              academy: row.academy, type: row.type || 'student',
+              courseGroup: row.courseGroup || courseCatalog.groupKeyFor(row.course) },
+    });
+  } catch (e) {
+    console.error('[login]', e);
+    res.status(500).json({ ok: false, error: 'Sign-in failed.' });
+  }
+});
+
+/** Everything "My Applications" needs. */
+app.get('/api/me', studentOnly, async (req, res) => {
+  const row = await store.findOne('registrations', { id: req.student.sub });
+  if (!row) return res.status(401).json({ ok: false, error: 'This account was deleted.' });
+  if (row.status !== 'approved') {
+    return res.status(403).json({ ok: false, status: row.status, error: 'This account is not approved.' });
+  }
+  const certs = await store.find('certificates', { registrationId: row.id });
+  /* Academy account: har wo certificate jo is academy ke naam se issue hua. */
+  const isAcademy = (row.type || 'student') === 'academy';
+  let academyCerts = [];
+  if (isAcademy) {
+    const all = await store.find('certificates');
+    const mine = [row.academy, row.name].filter(Boolean).map(s => String(s).toLowerCase().trim());
+    academyCerts = all.filter(c => {
+      const nm = String(c.academyName || c.academy || '').toLowerCase().trim();
+      return nm && mine.includes(nm);
+    });
+  }
+  res.json({
+    ok: true,
+    user: { id: row.id, name: row.name, email: row.email, course: row.course, dob: row.dob,
+            academy: row.academy, type: row.type || 'student',
+            courseGroup: row.courseGroup || courseCatalog.groupKeyFor(row.course),
+            courseGroupName: row.courseGroupName || courseCatalog.groupNameFor(row.course) },
+    courses: courseCatalog.forGroup(row.courseGroup || courseCatalog.groupKeyFor(row.course)),
+    mustChangePassword: Boolean(row.mustChangePassword),
+    applications: certs.map(publicCertificate),
+    academyCertificates: academyCerts.map(publicCertificate),
+  });
+});
+
+app.post('/api/me/change-password', studentOnly, async (req, res) => {
+  const row = await store.findOne('registrations', { id: req.student.sub });
+  if (!row) return res.status(404).json({ ok: false, error: 'Account not found.' });
+  const current = String((req.body && req.body.currentPassword) || '');
+  const next = String((req.body && req.body.newPassword) || '');
+  if (next.length < 8) return res.status(400).json({ ok: false, error: 'New password kam az kam 8 characters.' });
+  if (!(await bcrypt.compare(current, row.passwordHash || ''))) {
+    return res.status(401).json({ ok: false, error: 'The current password is incorrect.' });
+  }
+  await store.update('registrations', { id: row.id }, {
+    passwordHash: await bcrypt.hash(next, 10), mustChangePassword: false,
+  });
+  res.json({ ok: true });
+});
+
+/* =====================================================================
+   5. CERTIFICATES
+   ===================================================================== */
+function publicCertificate(c) {
+  return {
+    id: c.id,
+    certNo: c.certNo || '',
+    name: c.name,
+    email: c.studentEmail,
+    course: c.course,
+    template: c.template || courseCatalog.templateFor(c.course),
+    dob: c.dob || '',
+    /* student | academy — purane records me field na ho to academyName se derive. */
+    accountType: c.accountType || (c.academyName || c.academy ? 'academy' : 'student'),
+    academyName: c.academyName || c.academy || '',
+    status: c.status,                    // pending | issued | rejected
+    requestedAt: c.createdAt,
+    issuedAt: c.issuedAt || null,
+    rejectedAt: c.rejectedAt || null,
+    rejectReason: c.rejectReason || '',
+    verifyUrl: c.verifyUrl || '',
+    downloadUrl: c.status === 'issued' ? `/api/certificates/${c.id}/download` : '',
+    previewUrl: c.status === 'issued' ? `/api/certificates/${c.id}/preview` : '',
+  };
+}
+
+/** Student asks for a certificate — prefilled from the registration record. */
+app.post('/api/certificates/request', studentOnly, async (req, res) => {
+  try {
+    const row = await store.findOne('registrations', { id: req.student.sub });
+    if (!row) return res.status(404).json({ ok: false, error: 'Account not found.' });
+    if (row.status !== 'approved') return res.status(403).json({ ok: false, error: 'This account is not approved.' });
+
+    const course = clean(req.body && req.body.course) || row.course;
+    const dob = normaliseDob(req.body && req.body.dob) || row.dob;
+    const name = clean(req.body && req.body.name) || row.name;
+
+    const open = await store.find('certificates', { registrationId: row.id });
+    if (open.some(c => c.status === 'pending')) {
+      return res.status(409).json({ ok: false, error: 'You already have a certificate request pending with the admin.' });
+    }
+    if (open.some(c => c.status === 'issued' && c.course === course)) {
+      return res.status(409).json({ ok: false, error: `A certificate for ${course} has already been issued.` });
+    }
+
+    const created = await store.insert('certificates', {
+      registrationId: row.id,
+      accountType: row.type || 'student',
+      academyName: row.academy || '',
+      studentEmail: row.email,
+      name, course, dob,
+      template: courseCatalog.templateFor(course),
+      status: 'pending',
+      provider: provider(),
+      dateText: cert.formatDate(new Date().toISOString().slice(0, 10)),
+    });
+    console.log('[cert] requested', row.email, course);
+    res.json({ ok: true, application: publicCertificate(created) });
+  } catch (e) {
+    console.error('[cert/request]', e);
+    res.status(500).json({ ok: false, error: 'Could not save the request.' });
+  }
+});
+
+app.get('/api/my-certificates', studentOnly, async (req, res) => {
+  const rows = await store.find('certificates', { registrationId: req.student.sub });
+  res.json({ ok: true, applications: rows.map(publicCertificate) });
+});
+
+/** Admin queue. */
+/* --------------------------------------------------- app config (provider) */
+app.get('/api/config', (_req, res) => res.json({
+  ok: true,
+  provider: provider(),
+  baseDomain: siteBase(),
+  apiUrl: envApiUrl || siteBase(),
+  verifyBase: verifyBase(),
+}));
+
+app.put('/api/admin/config', adminOnly, async (req, res) => {
+  const next = clean(req.body && req.body.provider);
+  if (!next) return res.status(400).json({ ok: false, error: 'Enter the provider name.' });
+  if (next.length > 90) return res.status(400).json({ ok: false, error: 'The provider name is too long (max 90).' });
+  try {
+    const row = await store.findOne('settings', { id: CONFIG_ID });
+    if (row) await store.update('settings', { id: CONFIG_ID }, { provider: next });
+    else await store.insert('settings', { id: CONFIG_ID, provider: next });
+    CONFIG.provider = next;
+    res.json({ ok: true, provider: next });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: 'Could not save the provider: ' + e.message });
+  }
+});
+
+app.get('/api/certificates', adminOnly, async (req, res) => {
+  try {
+    const filter = {};
+    if (req.query.status) filter.status = String(req.query.status);
+    const type = String(req.query.type || '').toLowerCase();
+    const typed = type === 'student' || type === 'academy';
+    if (typed) filter.accountType = type;
+
+    const [page, counts] = await Promise.all([
+      store.findPage('certificates', filter, {
+        page: req.query.page,
+        limit: req.query.limit,
+        search: req.query.q,
+        searchFields: CERT_SEARCH_FIELDS,
+        projection: CERT_PROJECTION,
+      }),
+      store.countsBy('certificates', typed ? { accountType: type } : {}, 'status'),
+    ]);
+
+    res.json({
+      ok: true,
+      certificates: page.rows.map(publicCertificate),
+      total: page.total,
+      page: page.page,
+      pages: page.pages,
+      limit: page.limit,
+      counts: {
+        pending: counts.pending || 0,
+        issued: counts.issued || 0,
+        rejected: counts.rejected || 0,
+        all: counts.all || 0,
+      },
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+/** Admin approves -> PDF + QR + email. */
+app.post('/api/certificates/:id/approve', adminOnly, async (req, res) => {
+  try {
+    const row = await store.findOne('certificates', { id: req.params.id });
+    if (!row) return res.status(404).json({ ok: false, error: 'Certificate request not found.' });
+    if (row.status === 'issued') return res.status(409).json({ ok: false, error: 'This certificate has already been issued.' });
+
+    let certNo = clean(req.body && req.body.certNo);
+    if (!certNo) {
+      do { certNo = String(Math.floor(10000000 + Math.random() * 89999999)); }
+      while (await store.findOne('certificates', { certNo }));
+    } else if (await store.findOne('certificates', { certNo })) {
+      return res.status(409).json({ ok: false, error: `Certificate number "${certNo}" already exists.` });
+    }
+
+    const name = clean(req.body && req.body.name) || row.name;
+    const course = clean(req.body && req.body.course) || row.course;
+    const dateText = cert.formatDate((req.body && req.body.issueDate) || new Date().toISOString().slice(0, 10));
+    const verifyUrl = verifyLink(certNo);
+    const qrDataUrl = await cert.qrFor(verifyUrl);
+
+    /* Template course se tay hota hai: First Aid = OSHEQ design, baqi = OSHAS.
+       Admin chahe to request body se override kar sakta hai. */
+    const template = clean(req.body && req.body.template)
+      || courseCatalog.templateFor(course) || row.template || 'oshas';
+
+    /* Academy certificate: "Safety Solution Pvt Ltd." ki jagah academy ka apna
+       naam chhapta hai (serif face). Student certificate par provider hi rehta hai. */
+    const isAcademy = (row.accountType || 'student') === 'academy';
+    const providerLine = isAcademy
+      ? (row.academyName || row.academy || row.name)
+      : (clean(req.body && req.body.provider) || row.provider || provider());
+
+    const made = await cert.build({
+      name, course, template,
+      provider: providerLine,
+      providerSerif: isAcademy,
+      dateText, certNo, qrDataUrl,
+    });
+
+    let storage = 'local', pdfUrl = null, uploadError = null;
+    if (cloud.isConfigured()) {
+      try {
+        const p = await cloud.uploadPdf(made.pdfPath, certNo, { certNo, name, course, dateText, verifyUrl });
+        pdfUrl = p.secure_url; storage = 'cloudinary';
+      } catch (e) { uploadError = e.message; }
+    }
+
+    const updated = await store.update('certificates', { id: row.id }, {
+      status: 'issued',
+      certNo, name, course, dateText, verifyUrl, template, provider: providerLine,
+      storage, pdfUrl, uploadError, issuedAt: new Date().toISOString(),
+      pdfBytes: made.pdfBytes,
+      issuedBy: (req.admin && req.admin.email) || 'admin',
+    });
+
+    const downloadUrl = `${backendBase(req)}/api/certificates/${row.id}/download`;
+    const loginUrl = `${siteBase()}/portal`;
+    const mail = await mailer.safeSend({
+      to: row.studentEmail,
+      ...mailer.certificateReadyEmail({ name, course, certNo, downloadUrl, verifyUrl, loginUrl }),
+    });
+
+    console.log('[cert] issued', certNo, row.studentEmail);
+    res.json({
+      ok: true,
+      certificate: publicCertificate(updated),
+      files: { pdf: made.pdfPath, png: made.pngPath },
+      mail,
+    });
+  } catch (e) {
+    console.error('[cert/approve]', e);
+    res.status(500).json({ ok: false, error: 'Certificate banane me masla hua: ' + e.message });
+  }
+});
+
+app.post('/api/certificates/:id/reject', adminOnly, async (req, res) => {
+  const row = await store.update('certificates', { id: req.params.id }, {
+    status: 'rejected', rejectedAt: new Date().toISOString(),
+    rejectReason: clean(req.body && req.body.reason),
+  });
+  if (!row) return res.status(404).json({ ok: false, error: 'Request not found.' });
+  res.json({ ok: true, certificate: publicCertificate(row) });
+});
+
+/** Download — the owning student or an admin. */
+app.get('/api/certificates/:id/download', selfOrAdmin, async (req, res) => {
+  const row = await store.findOne('certificates', { id: req.params.id });
+  if (!row) return res.status(404).json({ ok: false, error: 'Certificate not found.' });
+  if (row.status !== 'issued') return res.status(403).json({ ok: false, error: 'This certificate is not approved yet.' });
+
+  if (req.student && req.student.role === 'student' && row.registrationId !== req.student.sub) {
+    return res.status(403).json({ ok: false, error: 'This certificate does not belong to you.' });
+  }
+  if (row.storage === 'cloudinary' && row.pdfUrl) return res.redirect(302, row.pdfUrl);
+
+  const file = path.join(cert.PDF_DIR, `${row.certNo}.pdf`);
+  if (!fs.existsSync(file)) return res.status(404).json({ ok: false, error: 'PDF file not found.' });
+  res.setHeader('Content-Disposition', `attachment; filename="OSHEQ-${row.certNo}.pdf"`);
+  res.type('application/pdf').sendFile(file);
+});
+
+app.get('/api/certificates/:id/preview', selfOrAdmin, async (req, res) => {
+  const row = await store.findOne('certificates', { id: req.params.id });
+  if (!row) return res.status(404).json({ ok: false, error: 'Certificate not found.' });
+  if (row.storage === 'cloudinary' && row.previewUrl) return res.redirect(302, row.previewUrl);
+  const png = path.join(cert.PNG_DIR, `${row.certNo}.png`);
+  if (!fs.existsSync(png)) return res.status(404).json({ ok: false, error: 'Preview is not available.' });
+  res.type('image/png').sendFile(png);
+});
+
+/** Public verification by certificate number. */
+/* Alias used by the Vercel verify function and by QR deep links:
+   GET /api/verify/<certNo> -> same JSON as /api/verify?certNo=<certNo> */
+app.get('/api/verify/:certNo', async (req, res, next) => {
+  req.query.certNo = String(req.params.certNo || '').replace(/\.pdf$/i, '');
+  return app._router.handle(Object.assign(req, { url: '/api/verify' }), res, next);
+});
+
+app.get('/api/verify', async (req, res) => {
+  const certNo = clean(req.query.certNo || req.query.number || req.query.certificateNumber);
+  const asked = clean(req.query.name || req.query.username || req.query.fullName);
+  if (!certNo) return res.status(400).json({ ok: false, valid: false, error: 'Certificate number is required.' });
+
+  const row = await store.findOne('certificates', { certNo });
+  if (!row || row.status !== 'issued') {
+    return res.status(404).json({ ok: false, valid: false, error: 'Is number ka koi certificate not found.' });
+  }
+
+  const squash = (v) => String(v || '').toLowerCase().replace(/[^a-z0-9\u0600-\u06FF]+/g, ' ').trim();
+  if (asked && squash(asked) && squash(row.name) !== squash(asked)) {
+    return res.status(404).json({
+      ok: false, valid: false,
+      error: 'Certificate number found, but the name does not match. Enter the name as printed on the certificate.',
+    });
+  }
+
+  res.json({
+    ok: true, valid: true,
+    certificate: {
+      certNo: row.certNo,
+      name: row.name,
+      course: row.course,
+      dateText: row.dateText,
+      provider: row.provider || provider(),
+      academy: row.academy || '',
+      issuedAt: row.issuedAt || null,
+      verifyUrl: row.verifyUrl || verifyLink(row.certNo),
+    },
+  });
+});
+
+/* QR landing page */
+/* QR link: https://<BASE_DOMAIN>/verify/<certNo> — same page as /v/:certNo. */
+app.get('/verify/:certNo', async (req, res) => {
+  const row = await store.findOne('certificates', { certNo: req.params.certNo });
+  if (!row || row.status !== 'issued') return res.status(404).send(cert.notFoundHtml(req.params.certNo));
+  res.send(cert.verifyHtml(row, { backendBase: backendBase(req) }));
+});
+
+app.get('/v/:certNo', async (req, res) => {
+  const row = await store.findOne('certificates', { certNo: req.params.certNo });
+  if (!row || row.status !== 'issued') return res.status(404).send(cert.notFoundHtml(req.params.certNo));
+  res.send(cert.verifyHtml(row, { backendBase: backendBase(req) }));
+});
+
+/* =====================================================================
+   6. ADMIN — academies CRUD
+   ===================================================================== */
+/* Directory list: search + city + status filters, pagination, live counts.
+   Academies table + academy-type accounts (auto-listed) dono isi list me aate hain. */
+app.get('/api/academies', async (req, res) => {
+  const q = clean(req.query.q).toLowerCase();
+  const city = clean(req.query.city);
+  const status = clean(req.query.status);
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(50, Math.max(5, parseInt(req.query.limit, 10) || 10));
+
+  const [rows, regs, certs] = await Promise.all([
+    store.find('academies'),
+    store.find('registrations'),
+    store.find('certificates'),
+  ]);
+
+  const norm = (v) => String(v || '').trim().toLowerCase();
+
+  /* Har academy ke live numbers. */
+  const statsFor = (name) => {
+    const key = norm(name);
+    if (!key) return { students: 0, approved: 0, pending: 0, certificates: 0, courses: [] };
+    const mine = regs.filter((r) => norm(r.academy) === key && (r.type || 'student') === 'student');
+    const certCount = certs.filter((c) => norm(c.academyName || c.academy) === key).length;
+    const courses = [...new Set(mine.map((r) => r.course).filter(Boolean))];
+    return {
+      students: mine.length,
+      approved: mine.filter((r) => r.status === 'approved').length,
+      pending: mine.filter((r) => r.status === 'pending').length,
+      certificates: certCount,
+      courses,
+    };
+  };
+
+  const list = rows.map((a) => ({ ...a, source: 'directory', ...statsFor(a.name) }));
+
+  /* Academy account jis ka directory entry nahi bana, wo bhi dikhe (read-only). */
+  const seen = new Set(rows.map((a) => norm(a.name)));
+  for (const r of regs) {
+    if ((r.type || 'student') !== 'academy') continue;
+    const nm = r.name || '';
+    if (!nm || seen.has(norm(nm))) continue;
+    seen.add(norm(nm));
+    list.push({
+      id: `acct-${r.id}`,
+      name: nm,
+      location: r.academy || '',
+      phone: r.phone || '',
+      email: r.email || '',
+      status: r.status === 'approved' ? 'Active' : 'Pending',
+      createdAt: r.createdAt,
+      source: 'account',
+      ...statsFor(nm),
+    });
+  }
+
+  let filtered = list;
+  if (q) {
+    filtered = filtered.filter((a) =>
+      `${a.name} ${a.location} ${a.phone} ${a.email}`.toLowerCase().includes(q));
+  }
+  if (city) filtered = filtered.filter((a) => norm(a.location) === norm(city));
+  if (status) filtered = filtered.filter((a) => norm(a.status) === norm(status));
+
+  filtered.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+
+  const total = filtered.length;
+  const pages = Math.max(1, Math.ceil(total / limit));
+  const safePage = Math.min(page, pages);
+  const items = filtered.slice((safePage - 1) * limit, safePage * limit);
+
+  const cities = [...new Set(list.map((a) => a.location).filter(Boolean))].sort();
+  const statuses = [...new Set(list.map((a) => a.status).filter(Boolean))].sort();
+
+  res.json({
+    ok: true,
+    academies: items,
+    meta: {
+      total, page: safePage, pages, limit,
+      cities, statuses,
+      totals: {
+        academies: list.length,
+        active: list.filter((a) => norm(a.status) === 'active').length,
+        students: list.reduce((n, a) => n + (a.students || 0), 0),
+        certificates: list.reduce((n, a) => n + (a.certificates || 0), 0),
+      },
+    },
+  });
+});
+
+/* Academy detail: profile + uske students + uske certificates. */
+app.get('/api/academies/:id', adminOnly, async (req, res) => {
+  const norm = (v) => String(v || '').trim().toLowerCase();
+  const id = req.params.id;
+  let academy = null;
+  let account = null;
+
+  if (id.startsWith('acct-')) {
+    account = await store.findOne('registrations', { id: id.slice(5) });
+    if (!account) return res.status(404).json({ ok: false, error: 'Academy not found.' });
+    academy = { id, name: account.name, location: account.academy, phone: account.phone, email: account.email, status: account.status === 'approved' ? 'Active' : 'Pending', createdAt: account.createdAt, source: 'account' };
+  } else {
+    academy = await store.findOne('academies', { id });
+    if (!academy) return res.status(404).json({ ok: false, error: 'Academy not found.' });
+    academy = { ...academy, source: 'directory' };
+  }
+
+  const key = norm(academy.name);
+  const regs = await store.find('registrations');
+  const students = regs.filter((r) => norm(r.academy) === key && (r.type || 'student') === 'student');
+  const certs = (await store.find('certificates')).filter((c) =>
+    norm(c.academyName || c.academy) === key || (account && norm(c.studentEmail) === norm(account.email)));
+
+  res.json({
+    ok: true,
+    academy,
+    students: students.map(publicRegistration),
+    certificates: certs.map(publicCertificate),
+  });
+});
+
+app.post('/api/academies', adminOnly, async (req, res) => {
+  const name = clean(req.body && req.body.name);
+  if (!name) return res.status(400).json({ ok: false, error: 'Academy name is required.' });
+  const row = await store.insert('academies', {
+    name,
+    location: clean(req.body.location),
+    phone: clean(req.body.phone),
+    email: lower(req.body.email),
+    status: clean(req.body.status) || 'Active',
+  });
+  res.json({ ok: true, academy: row });
+});
+
+app.put('/api/academies/:id', adminOnly, async (req, res) => {
+  const patch = {};
+  for (const k of ['name', 'location', 'phone', 'status']) if (req.body[k] !== undefined) patch[k] = clean(req.body[k]);
+  if (req.body.email !== undefined) patch.email = lower(req.body.email);
+  const row = await store.update('academies', { id: req.params.id }, patch);
+  if (!row) return res.status(404).json({ ok: false, error: 'Academy not found.' });
+  res.json({ ok: true, academy: row });
+});
+
+app.delete('/api/academies/:id', adminOnly, async (req, res) => {
+  const n = await store.remove('academies', { id: req.params.id });
+  if (!n) return res.status(404).json({ ok: false, error: 'Academy not found.' });
+  res.json({ ok: true });
+});
+
+/* =====================================================================
+   7. ADMIN — dashboard stats
+   ===================================================================== */
+app.get('/api/admin/stats', adminOnly, async (_req, res) => {
+  const t0 = Date.now();
+  try {
+    const [regStatus, regTypes, certStatus, academies, monthly, recentRegs, recentCerts] = await Promise.all([
+      store.countsBy('registrations', {}, 'status'),
+      store.countsBy('registrations', {}, 'type'),
+      store.countsBy('certificates', {}, 'status'),
+      store.count('academies', {}),
+      store.monthly(),
+      store.find('registrations', {}, { limit: 6, projection: REG_PROJECTION }),
+      store.find('certificates', {}, { limit: 6, projection: CERT_PROJECTION }),
+    ]);
+
+    res.json({
+      ok: true,
+      stats: {
+        registrations: regStatus.all || 0,
+        pendingRegistrations: regStatus.pending || 0,
+        approvedRegistrations: regStatus.approved || 0,
+        rejectedRegistrations: regStatus.rejected || 0,
+        students: regTypes.student || 0,
+        academiesCount: regTypes.academy || 0,
+        certificates: certStatus.all || 0,
+        pendingCertificates: certStatus.pending || 0,
+        issuedCertificates: certStatus.issued || 0,
+        rejectedCertificates: certStatus.rejected || 0,
+        academies,
+      },
+      monthly,
+      recentRegistrations: recentRegs.map(publicRegistration),
+      recentCertificates: recentCerts.map(publicCertificate),
+      store: { mode: store.mode, ms: Date.now() - t0 },
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+/* ------------------------------------------------------------- 404 */
+/* QR image for the certificate (PNG) — verify page + PDF dono isi. */
+app.get('/api/qr/:certNo', async (req, res) => {
+  try {
+    const certNo = String(req.params.certNo || '').replace(/\.png$/i, '');
+    if (!certNo) return res.status(400).json({ ok: false, error: 'Certificate number required.' });
+    const dataUrl = await cert.qrFor(certNo);          /* qrFor data URL deta hai */
+    const b64 = String(dataUrl).split(',')[1] || '';
+    const buf = Buffer.from(b64, 'base64');
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(buf);
+  } catch (e) {
+    res.status(500).json({ ok: false, error: 'Could not generate the QR code.' });
+  }
+});
+
+app.use((req, res) => res.status(404).json({ ok: false, error: 'Not found', path: req.originalUrl }));
+
+/* ------------------------------------------------------------- boot */
+const PORT = process.env.PORT || 5000;
+store.init().catch(() => {}).then(() => loadConfig()).finally(() => {
+  app.listen(PORT, () => {
+    console.log(`\nOSHEQ API  ->  http://localhost:${PORT}`);
+    console.log(`store=${store.mode}  mailer=${mailer.configured() ? 'smtp' : 'outbox'}  renderer=pure-js`);
+    console.log(`admin login: ${process.env.ADMIN_EMAIL || 'admin@osheq.us'}`);
+  });
+});
+
+module.exports = app;

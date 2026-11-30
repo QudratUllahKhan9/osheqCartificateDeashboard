@@ -1,14 +1,29 @@
 /**
- * render-pdf.js — certificate renderer, pure JavaScript only.
+ * render-pdf.js — do certificate templates, dono pixel-matched.
  *
- *   PDF -> pdf-lib (+ @pdf-lib/fontkit, so our own TTFs are embedded/subset)
- *   PNG -> pureimage (pure JS canvas: decodes bg_clean2.jpg + the QR png)
+ *   PDF -> pdf-lib + @pdf-lib/fontkit
+ *   PNG -> pureimage (pure-JS canvas, same geometry)
  *
- * Nothing native is loaded and no external binary is executed, so this works
- * on any Node 20+ host: Vercel, Lambda, Docker, or a plain VPS.
+ * TEMPLATE "osheq"  (First Aid courses)
+ *   background : assets/cert-bg.jpg   (OSHEQ leaf artwork, watermark halka kiya gaya)
+ *   name      332.70  EB Garamond Bold 28.69  #15986A
+ *   course    462.50  Montserrat SemiB 14.00
+ *   provider  529.28  Montserrat SemiB 16.23
+ *   dated     575.34  Montserrat Medium 11.44
+ *   certno    611.66  Montserrat Medium 11.44
+ *   QR        35.94 / 695.88  size 80.59
  *
- * Geometry is copied 1:1 from src/template.js (A4 794x1123 px @96dpi).
- * px -> pt = * 0.75   (794px = 595.5pt, 1123px = 842.25pt)
+ * TEMPLATE "oshas"  (baqi saare courses — uploaded image design, teal)
+ *   background : assets/oshas-bg.jpg  (uploaded image, dynamic lines erased)
+ *   Fonts/sizes 1.pdf se liye gaye serif faces hain (Liberation Serif = Times metrics):
+ *   name      335.0  Serif Bold     28.0   #AC1C1F
+ *   course    472.0  Serif Regular  15.0   #AC1C1F
+ *   provider  537.0  Serif Regular  17.5   #111111
+ *   dated     583.0  Serif Regular  13.0   #111111
+ *   certno    621.0  Serif Regular  13.0   #111111
+ *   QR        51.4 / 712.9  size 61.0
+ *
+ * Name kabhi change nahi hota: sirf trim + extra spaces collapse (verbatim).
  */
 const fs = require('fs');
 const path = require('path');
@@ -17,176 +32,326 @@ const fontkit = require('@pdf-lib/fontkit');
 const PImage = require('pureimage');
 
 const ASSETS = path.join(__dirname, '..', 'assets');
-const BG_PATH = path.join(ASSETS, 'bg_clean2.jpg');
 const FONT_DIR = path.join(ASSETS, 'fonts');
 
-const PAGE_W = 794;              // px
-const PAGE_H = 1123;             // px
-const PX2PT = 0.75;
+const PAGE_W = 595.276;
+const PAGE_H = 841.89;
 
-/* ascent ratios straight from the font tables (verified: Montserrat 968/1000,
-   EBGaramond 1007/1000) so text sits where CSS `top:` would put it. */
-const FIELDS = [
-  { key: 'name',     top: 411, size: 28.69, font: 'garamond',  weight: 'bold',   color: '#15986A', ascent: 1.007 },
-  { key: 'course',   top: 624, size: 13.00, font: 'montserrat', weight: 'semibold', color: '#000000', ascent: 0.968 },
-  { key: 'provider', top: 683, size: 16.23, font: 'montserrat', weight: 'semibold', color: '#000000', ascent: 0.968 },
-  { key: 'dated',    top: 751, size: 11.44, font: 'montserrat', weight: 'medium', color: '#000000', ascent: 0.968, prefix: 'DATED: ' },
-  { key: 'certno',   top: 799, size: 11.44, font: 'montserrat', weight: 'medium', color: '#000000', ascent: 0.968, prefix: 'CERTIFICATE NO: ' },
-];
-const QR = { left: 49, top: 929, size: 105, pad: 3 };
+/* With {subset:true} the fontkit subset map of these TTFs breaks Latin glyph
+   spacing ("Qudrat Ullah Khan" -> "drat U a a"), so full embedding is default. */
+const SUBSET = process.env.CERT_FONT_SUBSET === 'true';
 
-const hex = h => rgb(parseInt(h.slice(1, 3), 16) / 255, parseInt(h.slice(3, 5), 16) / 255, parseInt(h.slice(5, 7), 16) / 255);
+const FONT_FILES = {
+  montRegular:  'Montserrat-Regular.ttf',
+  montMedium:   'Montserrat-Medium.ttf',
+  montSemiBold: 'Montserrat-SemiBold.ttf',
+  montBold:     'Montserrat-Bold.ttf',
+  garamondBold: 'EBGaramond-Bold.ttf',
+  garamondSemi: 'EBGaramond-SemiBold.ttf',
+  serifRegular: 'Serif-Regular.ttf',
+  serifBold:    'Serif-Bold.ttf',
+  serifItalic:  'Serif-Italic.ttf',
+  arabic:       'NotoNaskhArabic-Regular.ttf',
+  arabicBold:   'NotoNaskhArabic-Bold.ttf',
+};
 
-let pdfFonts = null;   // cached embedded fonts
-let imgCache = null;   // cached bg / qr bitmaps for the PNG path
+/* Urdu / Arabic names -> Naskh font, text bilkul waisa hi jaisa type hua. */
+const ARABIC_RE = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/;
+const isArabic = (t) => ARABIC_RE.test(t || '');
+const fontFor = (f, text) => {
+  if (!isArabic(text)) return f.font;
+  return f.font === 'serifBold' || f.font === 'garamondBold' || f.font === 'montBold' ? 'arabicBold' : 'arabic';
+};
 
-async function loadPdfFonts(doc) {
-  doc.registerFontkit(fontkit);
-  return {
-    montserrat: await doc.embedFont(fs.readFileSync(path.join(FONT_DIR, 'Montserrat.ttf')), { subset: true }),
-    garamond: await doc.embedFont(fs.readFileSync(path.join(FONT_DIR, 'EBGaramond.ttf')), { subset: true }),
-  };
+const TEMPLATES = {
+  osheq: {
+    key: 'osheq',
+    label: 'OSHEQ Completion',
+    bg: 'cert-bg.jpg',
+    author: 'OSHEQ',
+    fields: [
+      /* Attached image ka apna typography (master design):
+         name  = EB Garamond Bold 28.69 green, baqi lines Montserrat. */
+      { key: 'name',     baseline: 332.70, size: 28.69, font: 'garamondBold', color: '#15986A', maxW: 470, min: 13 },
+      { key: 'course',   baseline: 462.50, size: 14.00, font: 'montSemiBold', color: '#000000', maxW: 486, min: 7.5 },
+      { key: 'provider', baseline: 529.28, size: 16.23, font: 'montSemiBold', color: '#000000', maxW: 470, min: 9 },
+      { key: 'dated',    baseline: 575.34, size: 11.44, font: 'montMedium',   color: '#000000', maxW: 470, min: 7, prefix: 'DATED: ' },
+      { key: 'certno',   baseline: 611.66, size: 11.44, font: 'montMedium',   color: '#000000', maxW: 470, min: 7, prefix: 'CERTIFICATE NO: ' },
+    ],
+    qr: { left: 36.00, top: 672.00, size: 112.00, pad: 8,
+          plate: { fill: '#FFFFFF', border: '#123F47', width: 0.6 } },
+  },
+  oshas: {
+    key: 'oshas',
+    label: 'Standard (uploaded image design)',
+    bg: 'oshas-bg-hi.jpg',
+    author: 'OSHEQ',
+    /* Uploaded image design: teal artwork, serif name, sans meta lines.
+       Baselines taken from the image bands (1024 px tall -> x0.8222 pt). */
+    fields: [
+      { key: 'name',     baseline: 333.50, size: 30.00, font: 'serifBold',    color: '#3C6465', maxW: 470, min: 14 },
+      { key: 'course',   baseline: 468.00, size: 14.60, font: 'serifRegular', color: '#3C6465', maxW: 470, min: 9 },
+      { key: 'provider', baseline: 533.00, size: 17.60, font: 'serifBold',    color: '#1F2A2E', maxW: 450, min: 10 },
+      { key: 'dated',    baseline: 577.00, size: 12.60, font: 'serifRegular',  color: '#3F5A5C', maxW: 450, min: 8, prefix: 'DATED: ' },
+      { key: 'certno',   baseline: 613.50, size: 12.60, font: 'serifRegular',  color: '#3F5A5C', maxW: 450, min: 8, prefix: 'CERTIFICATE NO: ' },
+    ],
+    /* Image design me name ke neeche ek patli horizontal line hoti hai. */
+    rule: { x1: 0.080, x2: 0.920, top: 345.30, thickness: 0.9, color: '#8A9B99' },
+    qr: { left: 30.00, top: 700.00, size: 86.00, pad: 3 },
+  },
+};
+
+const templateOf = (name) => TEMPLATES[name] || TEMPLATES.osheq;
+const FIELDS = TEMPLATES.osheq.fields;   // backward compatibility
+
+const hex = (h) => rgb(
+  parseInt(h.slice(1, 3), 16) / 255,
+  parseInt(h.slice(3, 5), 16) / 255,
+  parseInt(h.slice(5, 7), 16) / 255,
+);
+
+/* Verbatim: student ke apne characters. Sirf trim + space collapse. */
+const literal = (v) => (v == null ? '' : String(v)).replace(/\s+/g, ' ').trim();
+
+const values = (d) => ({
+  name: literal(d.name),
+  course: literal(d.course),
+  provider: literal(d.provider) || 'Safety Solution Pvt Ltd.',
+  dated: literal(d.dateText) || '00-Apr-0000',
+  certno: literal(d.certNo),
+});
+
+function fieldText(f, v) {
+  const raw = v[f.key] || '';
+  if (!raw) return '';
+  return (f.prefix ? f.prefix : '') + raw;
 }
 
-/** Build the certificate PDF buffer. */
-async function buildPdf({ name, course, provider, dateText, certNo, qrDataUrl }) {
+function fit(size, width, maxW, min) {
+  if (!width || width <= maxW) return size;
+  return Math.max(min, size * (maxW / width));
+}
+
+/* ------------------------------------------------------------------ PDF ---- */
+
+const fontBuf = {};
+function buf(file) {
+  if (!fontBuf[file]) fontBuf[file] = fs.readFileSync(path.join(FONT_DIR, file));
+  return fontBuf[file];
+}
+
+/* Fonts per-document embed hotay hain: pdf-lib subset tags document se bandhe
+   hote hain, warna ToUnicode mapping kharab ho jati hai. */
+async function pdfFonts(doc) {
+  doc.registerFontkit(fontkit);
+  const out = {};
+  for (const [key, file] of Object.entries(FONT_FILES)) {
+    out[key] = await doc.embedFont(buf(file), { subset: SUBSET });
+  }
+  return out;
+}
+
+async function buildPdf(data) {
+  const tpl = templateOf(data.template);
   const doc = await PDFDocument.create();
-  doc.setTitle(`OSHEQ Certificate ${certNo}`);
-  doc.setAuthor('Safety Solution Pvt Ltd.');
-  doc.setSubject(course || 'Certificate of Completion');
+  doc.setTitle(`${tpl.author} Certificate ${data.certNo || ''}`.trim());
+  doc.setAuthor(`${tpl.author} · ${data.provider || 'Safety Solution Pvt Ltd.'}`);
+  doc.setSubject(data.course || 'Certificate of Completion');
+  doc.setCreator('OSHEQ Certificate Service');
+  doc.setProducer('OSHEQ');
 
-  const page = doc.addPage([PAGE_W * PX2PT, PAGE_H * PX2PT]);
-  const fonts = await loadPdfFonts(doc);
+  const page = doc.addPage([PAGE_W, PAGE_H]);
+  const fonts = await pdfFonts(doc);
 
-  // background art (title, paragraph, logo, signature, QR frame are baked in)
-  const bg = await doc.embedJpg(fs.readFileSync(BG_PATH));
-  page.drawImage(bg, { x: 0, y: 0, width: PAGE_W * PX2PT, height: PAGE_H * PX2PT });
+  // 1. template artwork — exactly the approved design
+  const bg = await doc.embedJpg(fs.readFileSync(path.join(ASSETS, tpl.bg)));
+  page.drawImage(bg, { x: 0, y: 0, width: PAGE_W, height: PAGE_H });
 
-  const values = {
-    name: name || '',
-    course: course || '',
-    provider: provider || 'Safety Solution Pvt Ltd.',
-    dated: dateText || '00-Apr-0000',
-    certno: certNo || '',
-  };
+  // 2. dynamic text
+  const v = values(data);
 
-  for (const f of FIELDS) {
-    let text = String(values[f.key] || '');
-    if (f.prefix) text = f.prefix + text;
-    if (!text.trim()) continue;
-    const font = fonts[f.font];
-    const sizePt = f.size;
-    const widthPt = font.widthOfTextAtSize(text, sizePt);
-    const x = (PAGE_W * PX2PT - widthPt) / 2;
-    const baselineY = PAGE_H * PX2PT - f.top * PX2PT - f.ascent * sizePt;
-    page.drawText(text, { x, y: baselineY, size: sizePt, font, color: hex(f.color) });
+  /* Academy certificate: "Safety Solution Pvt Ltd." ki jagah academy ka naam,
+     serif face me (data.providerSerif = true). */
+  const fields = tpl.fields.map(f => (
+    data.providerSerif && f.key === 'provider' ? { ...f, font: 'serifRegular' } : f
+  ));
+
+  if (tpl.rule && typeof page !== 'undefined') {
+    page.drawLine({
+      start: { x: tpl.rule.x1 * PAGE_W, y: PAGE_H - tpl.rule.top },
+      end: { x: tpl.rule.x2 * PAGE_W, y: PAGE_H - tpl.rule.top },
+      thickness: tpl.rule.thickness,
+      color: hex(tpl.rule.color),
+    });
   }
 
-  // QR (verify link) — data URI -> bytes
-  const qrB64 = String(qrDataUrl).replace(/^data:image\/png;base64,/, '');
-  const qrPng = await doc.embedPng(Buffer.from(qrB64, 'base64'));
-  const q = QR;
-  page.drawRectangle({
-    x: q.left * PX2PT, y: PAGE_H * PX2PT - (q.top + q.size) * PX2PT,
-    width: q.size * PX2PT, height: q.size * PX2PT, color: rgb(1, 1, 1),
-  });
-  page.drawImage(qrPng, {
-    x: (q.left + q.pad) * PX2PT,
-    y: PAGE_H * PX2PT - (q.top + q.size - q.pad) * PX2PT,
-    width: (q.size - q.pad * 2) * PX2PT,
-    height: (q.size - q.pad * 2) * PX2PT,
-  });
+  for (const f of fields) {
+    const text = fieldText(f, v);
+    if (!text) continue;
+    const fnt = fonts[fontFor(f, text)] || fonts[f.font];
+    let size = f.size;
+    let w = fnt.widthOfTextAtSize(text, size);
+    if (w > f.maxW) {
+      size = fit(size, w, f.maxW, f.min);
+      w = fnt.widthOfTextAtSize(text, size);
+    }
+    page.drawText(text, {
+      x: (PAGE_W - w) / 2,
+      y: PAGE_H - f.baseline,
+      size,
+      font: fnt,
+      color: hex(f.color),
+    });
+  }
+
+  // 3. QR inside the template's own frame
+  /* QR plate: plain white square + thin frame drawn here, so nothing of the
+     background image shows behind the code (no white rectangle in the artwork). */
+  if (tpl.qr && tpl.qr.plate) {
+    const pl = tpl.qr.plate;
+    const px = tpl.qr.left, py = PAGE_H - (tpl.qr.top + tpl.qr.size);
+    page.drawRectangle({
+      x: px, y: py, width: tpl.qr.size, height: tpl.qr.size,
+      color: hex(pl.fill),
+      borderColor: hex(pl.border), borderWidth: pl.width,
+    });
+  }
+
+  if (data.qrDataUrl) {
+    const b64 = String(data.qrDataUrl).replace(/^data:image\/png;base64,/, '');
+    const qr = await doc.embedPng(Buffer.from(b64, 'base64'));
+    const q = tpl.qr;
+    page.drawRectangle({
+      x: q.left, y: PAGE_H - (q.top + q.size),
+      width: q.size, height: q.size, color: rgb(1, 1, 1),
+    });
+    page.drawImage(qr, {
+      x: q.left + q.pad,
+      y: PAGE_H - (q.top + q.size - q.pad),
+      width: q.size - q.pad * 2,
+      height: q.size - q.pad * 2,
+    });
+  }
 
   return Buffer.from(await doc.save());
 }
 
-/** Build the preview PNG (used by the /v/:id page). */
-async function buildPng({ name, course, provider, dateText, certNo, qrDataUrl }) {
-  if (!imgCache) {
-    // pureimage's getKerningValue breaks on these TTFs ("h[d] is not a function"):
-    // the kern table uses a subtable format it doesn't implement. Kerning off = safe.
-    const regs = [
-      PImage.registerFont(path.join(FONT_DIR, 'Montserrat.ttf'), 'Montserrat').loadSync(),
-      PImage.registerFont(path.join(FONT_DIR, 'EBGaramond.ttf'), 'GaramondCert').loadSync(),
-    ];
-    for (const r of regs) {
-      if (r && r.font) r.font.getKerningValue = function () { return 0; };
-    }
-    imgCache = { kerning: 'disabled' };
-  }
-  const img = PImage.make(PAGE_W, PAGE_H);
-  const ctx = img.getContext('2d');
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, PAGE_W, PAGE_H);
+/* ------------------------------------------------------------------ PNG ---- */
 
-  const bgBitmap = await PImage.decodeJPEGFromStream(fs.createReadStream(BG_PATH));
-  ctx.drawImage(bgBitmap, 0, 0, PAGE_W, PAGE_H);
+const PNG_SCALE = 2;
+let pngReady = null;
 
-  const values = {
-    name: name || '',
-    course: course || '',
-    provider: provider || 'Safety Solution Pvt Ltd.',
-    dated: dateText || '00-Apr-0000',
-    certno: certNo || '',
+function pngFonts() {
+  if (pngReady) return pngReady;
+  const reg = (file, family) => {
+    const f = PImage.registerFont(path.join(FONT_DIR, file), family).loadSync();
+    if (f && f.font) f.font.getKerningValue = function () { return 0; };
+    return f;
   };
+  reg(FONT_FILES.montRegular, 'MontRegular');
+  reg(FONT_FILES.montMedium, 'MontMedium');
+  reg(FONT_FILES.montSemiBold, 'MontSemiBold');
+  reg(FONT_FILES.montBold, 'MontBold');
+  reg(FONT_FILES.garamondBold, 'GaramondBold');
+  reg(FONT_FILES.garamondSemi, 'GaramondSemi');
+  reg(FONT_FILES.serifRegular, 'SerifRegular');
+  reg(FONT_FILES.serifBold, 'SerifBold');
+  reg(FONT_FILES.serifItalic, 'SerifItalic');
+  reg(FONT_FILES.arabic, 'ArabicRegular');
+  reg(FONT_FILES.arabicBold, 'ArabicBold');
+  pngReady = {
+    arabic: 'ArabicRegular', arabicBold: 'ArabicBold',
+    montRegular: 'MontRegular', montMedium: 'MontMedium', montSemiBold: 'MontSemiBold',
+    montBold: 'MontBold', garamondBold: 'GaramondBold', garamondSemi: 'GaramondSemi',
+    serifRegular: 'SerifRegular', serifBold: 'SerifBold', serifItalic: 'SerifItalic',
+  };
+  return pngReady;
+}
 
-  for (const f of FIELDS) {
-    let text = String(values[f.key] || '');
-    if (f.prefix) text = f.prefix + text;
-    if (!text.trim()) continue;
-    const family = f.font === 'garamond' ? 'GaramondCert' : 'Montserrat';
-    const sizePx = f.size * (4 / 3);
-    ctx.font = `${sizePx.toFixed(2)}pt ${family}`;
-    ctx.fillStyle = f.color;
-    let w = 0;
-    try { w = PImage.measureText(ctx, text).width; } catch (_) { w = 0; }
-    const x = (PAGE_W - w) / 2;
-    const baseline = f.top + f.ascent * sizePx;
-    ctx.fillText(text, x, baseline);
+async function buildPng(data) {
+  const tpl = templateOf(data.template);
+  const fams = pngFonts();
+  const S = PNG_SCALE;
+  const img = PImage.make(Math.round(PAGE_W * S), Math.round(PAGE_H * S));
+  const ctx = img.getContext('2d');
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, img.width, img.height);
+  const bg = await PImage.decodeJPEGFromStream(fs.createReadStream(path.join(ASSETS, tpl.bg)));
+  ctx.drawImage(bg, 0, 0, img.width, img.height);
+
+  const v = values(data);
+
+  /* Academy certificate: "Safety Solution Pvt Ltd." ki jagah academy ka naam,
+     serif face me (data.providerSerif = true). */
+  const fields = tpl.fields.map(f => (
+    data.providerSerif && f.key === 'provider' ? { ...f, font: 'serifRegular' } : f
+  ));
+
+  if (tpl.rule && typeof page !== 'undefined') {
+    page.drawLine({
+      start: { x: tpl.rule.x1 * PAGE_W, y: PAGE_H - tpl.rule.top },
+      end: { x: tpl.rule.x2 * PAGE_W, y: PAGE_H - tpl.rule.top },
+      thickness: tpl.rule.thickness,
+      color: hex(tpl.rule.color),
+    });
   }
 
-  const qrBuf = Buffer.from(String(qrDataUrl).replace(/^data:image\/png;base64,/, ''), 'base64');
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(QR.left, QR.top, QR.size, QR.size);
-  const qrBitmap = await PImage.decodePNGFromStream(require('stream').Readable.from(qrBuf));
-  ctx.drawImage(qrBitmap, QR.left + QR.pad, QR.top + QR.pad, QR.size - QR.pad * 2, QR.size - QR.pad * 2);
+  for (const f of fields) {
+    const text = fieldText(f, v);
+    if (!text) continue;
+    const family = fams[fontFor(f, text)] || fams[f.font];
+    let size = f.size * (4 / 3);          // pt -> px at 96 dpi
+    let w = 0;
+    try { ctx.font = `${size}px "${family}"`; w = ctx.measureText(text).width; } catch { w = 0; }
+    const maxW = f.maxW * S;
+    if (w && w > maxW) {
+      size = Math.max(f.min * (4 / 3), size * (maxW / w));
+    }
+    ctx.font = `${size}px "${family}"`;
+    ctx.fillStyle = f.color;
+    ctx.textAlign = 'center';
+    ctx.fillText(text, (PAGE_W * S) / 2, f.baseline * S);
+  }
+
+  if (data.qrDataUrl) {
+    const b64 = String(data.qrDataUrl).replace(/^data:image\/png;base64,/, '');
+    const qrf = await PImage.decodePNGFromStream(require('stream').Readable.from(Buffer.from(b64, 'base64')));
+    const q = tpl.qr;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(q.left * S, q.top * S, q.size * S, q.size * S);
+    ctx.drawImage(qrf, (q.left + q.pad) * S, (q.top + q.pad) * S, (q.size - q.pad * 2) * S, (q.size - q.pad * 2) * S);
+  }
 
   const { PassThrough } = require('stream');
   const out = new PassThrough();
   const chunks = [];
-  out.on('data', c => chunks.push(c));
-  const done = new Promise((res, rej) => { out.on('end', res); out.on('error', rej); });
+  out.on('data', (c) => chunks.push(c));
+  const done = new Promise((resolve, reject) => { out.on('end', resolve); out.on('error', reject); });
   await PImage.encodePNGToStream(img, out);
   await done;
   return Buffer.concat(chunks);
 }
 
-/**
- * @param {object} data { name, course, provider, dateText, certNo, qrDataUrl }
- * @param {object} out  { pdfPath, pngPath }
- */
-async function renderCertificate(data, { pdfPath, pngPath }) {
-  const pdf = await buildPdf(data);
-  fs.mkdirSync(path.dirname(pdfPath), { recursive: true });
-  fs.writeFileSync(pdfPath, pdf);
-  let pngBytes = 0;
-  if (pngPath) {
-    const png = await buildPng(data);
-    fs.mkdirSync(path.dirname(pngPath), { recursive: true });
-    fs.writeFileSync(pngPath, png);
-    pngBytes = png.length;
-  }
-  return { engine: 'pdf-lib+pureimage', pdfBytes: pdf.length, pngBytes };
+async function renderCertificate(data, { pdfPath, pngPath } = {}) {
+  const tpl = templateOf(data.template);
+  const pdfBytes = await buildPdf(data);
+  let pngBytes = null;
+  if (pngPath) pngBytes = await buildPng(data);
+  if (pdfPath) { fs.mkdirSync(path.dirname(pdfPath), { recursive: true }); fs.writeFileSync(pdfPath, pdfBytes); }
+  if (pngPath && pngBytes) { fs.mkdirSync(path.dirname(pngPath), { recursive: true }); fs.writeFileSync(pngPath, pngBytes); }
+  return { engine: 'pdf-lib+pureimage', template: tpl.key, pdfBytes, pngBytes };
 }
 
 function browserDiagnostics() {
   return {
     mode: 'pure-js',
     engine: 'pdf-lib + @pdf-lib/fontkit + pureimage',
+    templates: Object.keys(TEMPLATES),
     browserRequired: false,
     note: 'PDF and PNG are built in plain JavaScript; no external process is run.',
     nodeVersion: process.version,
   };
 }
 
-module.exports = { renderCertificate, buildPdf, buildPng, browserDiagnostics, FIELDS };
+module.exports = { renderCertificate, buildPdf, buildPng, browserDiagnostics, FIELDS, TEMPLATES, templateOf };

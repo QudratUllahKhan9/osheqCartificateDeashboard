@@ -1,27 +1,32 @@
 {
-  "name": "osheq-certificate-backend",
-  "version": "4.0.0",
+  "name": "osheq-unified-api",
+  "version": "5.0.0",
   "private": true,
-  "type": "commonjs",
-  "main": "api/index.js",
-  "description": "OSHEQ certificate engine — pure-JS PDF + QR + Cloudinary (Vercel-safe)",
+  "main": "index.js",
+  "description": "OSHEQ unified API \u2014 ATP registration, admin approval, student login, certificate requests and PDF issuing.",
   "scripts": {
-    "start": "node src/server.js",
-    "dev": "node src/server.js",
-    "check": "node --check src/server.js && node --check src/render-pdf.js && node --check src/cloudinary.js && node --check src/config.js && node --check src/template.js && node --check src/verifyPage.js && node --check src/db.js",
-    "doctor": "node scripts/doctor.js"
-  },
-  "engines": {
-    "node": ">=20.x"
+    "start": "node index.js",
+    "dev": "node index.js",
+    "check": "node --check index.js && node --check src/store.js && node --check src/mailer.js && node --check src/certService.js && node --check src/render-pdf.js && node --check src/auth.js",
+    "migrate": "node scripts/migrate-json-to-mongo.js",
+    "migrate:pdfs": "node scripts/migrate-pdfs-to-cloudinary.js",
+    "check:store": "node scripts/check-store.js"
   },
   "dependencies": {
     "@pdf-lib/fontkit": "1.1.1",
+    "bcryptjs": "2.4.3",
     "cloudinary": "2.11.0",
-    "cors": "^2.8.6",
+    "cors": "2.8.5",
     "dotenv": "16.4.5",
     "express": "4.19.2",
+    "jsonwebtoken": "9.0.2",
+    "mongoose": "8.9.5",
+    "nodemailer": "6.9.16",
     "pdf-lib": "1.17.1",
     "pureimage": "0.4.13",
     "qrcode": "1.5.4"
+  },
+  "engines": {
+    "node": ">=20.x"
   }
 }
