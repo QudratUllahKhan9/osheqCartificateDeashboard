@@ -825,6 +825,54 @@ async function ensureCertFiles(row) {
   return { pdfFile: built.pdfPath, pngFile: built.pngPath };
 }
 
+/* ---------------------------------------- Cloudinary is NOT a public host
+ * Cloudinary refuses public delivery of raw PDF/ZIP files (untrusted or free
+ * account): a res.cloudinary.com/... .pdf link answers
+ *   401 {"error":{"message":"Customer is marked as untrusted"}}
+ * so redirecting the browser there can never work. Every PDF therefore leaves
+ * this API as bytes:
+ *   1. the local file, if this instance still has it
+ *   2. otherwise fetch the bytes server-side from Cloudinary (signed URL)
+ *   3. otherwise rebuild the PDF from the certificate record
+ * Step 3 always works, so a download never depends on Cloudinary's policy.
+ */
+async function cloudinaryPdfBuffer(row) {
+  if (!cloud.isConfigured()) return null;
+  const localId = row.pdfLocalId || row.certNo;
+  const url = cloud.signedPdfUrl(localId) || row.pdfUrl;
+  if (!url) return null;
+  try {
+    const r = await fetch(url);
+    if (!r.ok) return null;
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (buf.subarray(0, 4).toString() !== '%PDF') return null;
+    return buf;
+  } catch (e) {
+    console.warn('[pdf] cloudinary fetch failed:', e.message);
+    return null;
+  }
+}
+
+/** Send a certificate PDF whatever the storage is. Always application/pdf. */
+async function serveCertificatePdf(res, row) {
+  const certNo = String(row.certNo || '').trim();
+  const localFile = path.join(cert.PDF_DIR, `${certNo}.pdf`);
+
+  if (fs.existsSync(localFile)) return sendPdfFile(res, localFile, certNo);
+
+  const buf = await cloudinaryPdfBuffer(row);
+  if (buf) {
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="OSHEQ-${certNo}.pdf"`);
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+    res.setHeader('Cache-Control', 'private, max-age=60');
+    return res.end(buf);
+  }
+
+  const { pdfFile } = await ensureCertFiles(row);
+  return sendPdfFile(res, pdfFile, certNo);
+}
+
 /** Shared sender so every download answers the same headers. */
 function sendPdfFile(res, file, certNo) {
   res.setHeader('Content-Type', 'application/pdf');
@@ -874,18 +922,24 @@ app.post('/api/certificates/:id/approve', adminOnly, async (req, res) => {
       dateText, certNo, qrDataUrl,
     });
 
-    let storage = 'local', pdfUrl = null, uploadError = null;
+    let storage = 'local', pdfUrl = null, previewImageUrl = null, uploadError = null;
     if (cloud.isConfigured()) {
       try {
         const p = await cloud.uploadPdf(made.pdfPath, certNo, { certNo, name, course, dateText, verifyUrl });
+        /* Stored for reference only — never linked directly (Cloudinary 401s
+           raw PDFs for untrusted accounts). Downloads always go through /api. */
         pdfUrl = p.secure_url; storage = 'cloudinary';
+        try {
+          const pv = await cloud.uploadPreview(made.pngPath, certNo, { certNo });
+          previewImageUrl = pv.secure_url || cloud.previewDisplayUrl(cloud.imgPublicId(certNo));
+        } catch (_) {}
       } catch (e) { uploadError = e.message; }
     }
 
     const updated = await store.update('certificates', { id: row.id }, {
       status: 'issued',
       certNo, name, course, dateText, verifyUrl, template, provider: providerLine,
-      storage, pdfUrl, uploadError, issuedAt: new Date().toISOString(),
+      storage, pdfUrl, previewImageUrl, uploadError, issuedAt: new Date().toISOString(),
       pdfBytes: made.pdfBytes,
       issuedBy: (req.admin && req.admin.email) || 'admin',
     });
@@ -928,11 +982,8 @@ app.get('/api/certificates/:id/download', selfOrAdmin, async (req, res) => {
   if (req.student && req.student.role === 'student' && row.registrationId !== req.student.sub) {
     return res.status(403).json({ ok: false, error: 'This certificate does not belong to you.' });
   }
-  if (row.storage === 'cloudinary' && row.pdfUrl) return res.redirect(302, row.pdfUrl);
-
   try {
-    const { pdfFile } = await ensureCertFiles(row);
-    return sendPdfFile(res, pdfFile, row.certNo);
+    return await serveCertificatePdf(res, row);
   } catch (e) {
     console.error('[download] could not build the PDF:', e && e.stack ? e.stack : e);
     return res.status(500).json({ ok: false, error: 'Could not build the certificate PDF. Please try again.' });
@@ -942,7 +993,7 @@ app.get('/api/certificates/:id/download', selfOrAdmin, async (req, res) => {
 app.get('/api/certificates/:id/preview', selfOrAdmin, async (req, res) => {
   const row = await store.findOne('certificates', { id: req.params.id });
   if (!row) return res.status(404).json({ ok: false, error: 'Certificate not found.' });
-  if (row.storage === 'cloudinary' && row.previewUrl) return res.redirect(302, row.previewUrl);
+  if (row.storage === 'cloudinary' && row.previewImageUrl) return res.redirect(302, row.previewImageUrl);
   try {
     const { pngFile } = await ensureCertFiles(row);
     return res.type('image/png').sendFile(pngFile);
@@ -964,9 +1015,7 @@ app.get('/api/pdf/:certNo', async (req, res) => {
     if (!row || row.status !== 'issued') {
       return res.status(404).json({ ok: false, error: 'This certificate is not available.' });
     }
-    if (row.storage === 'cloudinary' && row.pdfUrl) return res.redirect(302, row.pdfUrl);
-    const { pdfFile } = await ensureCertFiles(row);
-    return sendPdfFile(res, pdfFile, certNo);
+    return await serveCertificatePdf(res, row);
   } catch (e) {
     console.error('[pdf]', e && e.stack ? e.stack : e);
     res.status(500).json({ ok: false, error: 'Could not build the certificate PDF.' });
@@ -980,7 +1029,7 @@ app.get('/api/preview/:certNo', async (req, res) => {
     if (!row || row.status !== 'issued') {
       return res.status(404).json({ ok: false, error: 'This certificate is not available.' });
     }
-    if (row.storage === 'cloudinary' && row.previewUrl) return res.redirect(302, row.previewUrl);
+    if (row.storage === 'cloudinary' && row.previewImageUrl) return res.redirect(302, row.previewImageUrl);
     const { pngFile } = await ensureCertFiles(row);
     return res.type('image/png').sendFile(pngFile);
   } catch (e) {
