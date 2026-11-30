@@ -237,6 +237,29 @@ app.get('/api/cors-check', (req, res) => res.json({
 /* =====================================================================
    1. PUBLIC REGISTRATION
    ===================================================================== */
+/* One switch for the whole flow (backend/.env):
+ *   AUTO_APPROVE_REGISTRATIONS=false -> signups wait for the admin (default)
+ *   AUTO_APPROVE_REGISTRATIONS=true  -> signup is approved at once and the
+ *                                      password is emailed immediately
+ */
+const autoApprove = () => String(process.env.AUTO_APPROVE_REGISTRATIONS || '').toLowerCase() === 'true';
+
+/** Approve a fresh signup in place (only when autoApprove() is on). */
+async function autoApproveRow(row) {
+  const password = randomPassword();
+  const passwordHash = await bcrypt.hash(password, 10);
+  const updated = await store.update('registrations', { id: row.id }, {
+    status: 'approved', approvedAt: new Date().toISOString(),
+    passwordHash, mustChangePassword: true, rejectReason: '',
+  });
+  const loginUrl = `${siteBase()}/login`;
+  const mail = await mailer.safeSend({
+    to: updated.email,
+    ...mailer.credentialsEmail({ name: updated.name, course: updated.course, email: updated.email, password, loginUrl }),
+  });
+  return { registration: updated, credentials: { email: updated.email, password, loginUrl }, mail };
+}
+
 async function registerHandler(req, res) {
   try {
     const body = req.body || {};
@@ -287,6 +310,20 @@ async function registerHandler(req, res) {
       text: `Hello ${name},\n\nYour registration has been submitted and is waiting for admin approval.\nCourse: ${course}\n\nOnce approved, the login password arrives on this email.\n\n- OSHEQ Certification`,
       html: `<p>Hello <b>${name}</b>,</p><p>Your registration has been submitted and is waiting for <b>admin approval</b>.</p><p><b>Course:</b> ${course}</p><p>Once approved, the login password arrives on this email.</p>`,
     }).catch(() => {});
+
+    if (autoApprove()) {
+      const out = await autoApproveRow(row);
+      return res.json({
+        ok: true,
+        status: 'approved',
+        autoApproved: true,
+        token: sign({ role: 'student', id: out.registration.id, email: out.registration.email, type: out.registration.type || 'student' }),
+        message: 'Registration approved. The password is on its way to this email.',
+        registration: publicRegistration(out.registration),
+        credentials: out.credentials,
+        mail: out.mail,
+      });
+    }
 
     res.json({
       ok: true,
@@ -1120,7 +1157,20 @@ app.use((req, res) => res.status(404).json({ ok: false, error: 'Not found', path
 
 /* ------------------------------------------------------------- boot */
 const PORT = process.env.PORT || 5000;
-store.init().catch(() => {}).then(() => loadConfig()).finally(() => {
+
+/* One init per process (serverless reuses the lambda, so the Mongo
+   connection and the settings row are cached across invocations). */
+let BOOT = null;
+function boot() {
+  if (!BOOT) BOOT = store.init().catch(() => {}).then(() => loadConfig());
+  return BOOT;
+}
+app.use((req, res, next) => { boot().then(() => next()).catch(() => next()); });
+
+if (process.env.VERCEL) {
+  /* nothing to listen to — Vercel calls module.exports(app) */
+  console.log('[boot] serverless mode');
+} else boot().finally(() => {
   app.listen(PORT, () => {
     console.log(`\nOSHEQ API  ->  http://localhost:${PORT}`);
     console.log(`store=${store.mode}  mailer=${mailer.configured() ? 'smtp' : 'outbox'}  renderer=pure-js`);
@@ -1129,3 +1179,4 @@ store.init().catch(() => {}).then(() => loadConfig()).finally(() => {
 });
 
 module.exports = app;
+module.exports.boot = boot;

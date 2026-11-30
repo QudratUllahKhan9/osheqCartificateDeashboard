@@ -1,37 +1,22 @@
-
 {
-  "$schema": "https://openapi.vercel.sh/vercel.json",
   "version": 2,
   "builds": [
     {
       "src": "api/index.js",
       "use": "@vercel/node",
       "config": {
-        "includeFiles": "assets/**",
-        "maxDuration": 60
+        "includeFiles": [
+          "assets/**",
+          "src/**",
+          "package.json"
+        ]
       }
     }
   ],
   "routes": [
     {
-      "src": "/v/(.*)",
-      "dest": "/api/index.js"
-    },
-    {
-      "src": "/api/(.*)",
-      "dest": "/api/index.js"
-    },
-    {
-      "src": "/previews/(.*)",
-      "dest": "/api/index.js"
-    },
-    {
-      "src": "/pdfs/(.*)",
-      "dest": "/api/index.js"
-    },
-    {
       "src": "/(.*)",
-      "dest": "/api/index.js"
+      "dest": "api/index.js"
     }
   ]
 }

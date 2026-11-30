@@ -8,17 +8,24 @@
 const fs = require('fs');
 const path = require('path');
 
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
+/* Vercel's filesystem is read-only except /tmp. */
+const DATA_DIR = process.env.DATA_DIR || (process.env.VERCEL ? '/tmp/osheq-data' : path.join(__dirname, '..', 'data'));
 const OUTBOX = path.join(DATA_DIR, 'mail-outbox.json');
 
 const configured = () => Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
 
 function outboxWrite(entry) {
-  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-  let rows = [];
-  try { rows = JSON.parse(fs.readFileSync(OUTBOX, 'utf8')); } catch { rows = []; }
-  rows.push(entry);
-  fs.writeFileSync(OUTBOX, JSON.stringify(rows.slice(-500), null, 2));
+  try {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    let rows = [];
+    try { rows = JSON.parse(fs.readFileSync(OUTBOX, 'utf8')); } catch { rows = []; }
+    rows.push(entry);
+    fs.writeFileSync(OUTBOX, JSON.stringify(rows.slice(-500), null, 2));
+  } catch (e) {
+    /* read-only disk (Vercel without SMTP): the password is still returned by
+       the approve API once, so the flow is never blocked by the outbox. */
+    console.warn('[mailer] outbox unavailable:', e.message);
+  }
 }
 
 const shell = (title, body) => `<div style="font-family:Segoe UI,Arial,sans-serif;max-width:580px;color:#2b2118">

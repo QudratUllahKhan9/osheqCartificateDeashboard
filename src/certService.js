@@ -4,7 +4,7 @@ const fs = require('fs');
 const QRCode = require('qrcode');
 const { renderCertificate } = require('./render-pdf');
 
-const WORK = process.env.WORK_DIR || path.join(__dirname, '..', 'work');
+const WORK = process.env.WORK_DIR || (process.env.VERCEL ? '/tmp/osheq-work' : path.join(__dirname, '..', 'work'));
 const PDF_DIR = path.join(WORK, 'pdf');
 const PNG_DIR = path.join(WORK, 'png');
 for (const d of [PDF_DIR, PNG_DIR]) if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
