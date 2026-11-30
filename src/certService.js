@@ -11,7 +11,7 @@ for (const d of [PDF_DIR, PNG_DIR]) if (!fs.existsSync(d)) fs.mkdirSync(d, { rec
 
 /* Verify link — QR isi URL par jata hai. .env (BASE_DOMAIN / VERIFY_BASE_URL)
    badalne se sab certificates ke QR apne aap update ho jate hain. */
-const BASE_DOMAIN = String(process.env.BASE_DOMAIN || 'https://oshas.us').replace(/\/+$/, '');
+const BASE_DOMAIN = String(process.env.BASE_DOMAIN || 'https://osheq-alpha.vercel.app').replace(/\/+$/, '');
 const VERIFY_BASE = String(process.env.VERIFY_BASE_URL || `${BASE_DOMAIN}/verify`).replace(/\/+$/, '');
 const verifyUrlFor = (certNo) => `${VERIFY_BASE}/${encodeURIComponent(String(certNo || ''))}`;
 
@@ -97,8 +97,7 @@ function verifyHtml(c, { backendBase }) {
   <div class="bar">
     <span class="badge">&#10003; VERIFIED CERTIFICATE</span>
     <div class="actions">
-      <a class="btn primary" href="${pdf}" target="_blank" rel="noopener">Download PDF</a>
-      <a class="btn" href="${png}" target="_blank" rel="noopener">Open image</a>
+      <span class="btn ghost">Verified from OSHEQ records</span>
     </div>
   </div>
   <div class="sheet">
