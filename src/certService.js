@@ -50,7 +50,6 @@ async function qrFor(url) {
 /* Verify page — same artwork, same positions as the PDF, so it looks identical. */
 function verifyHtml(c, { backendBase }) {
   const tplKey = c.template === 'oshas' ? 'oshas' : 'osheq';
-  const pdf = `${backendBase}/api/pdf/${encodeURIComponent(c.certNo)}`;
   const provider = c.provider || c.academy || 'Safety Solution Pvt Ltd.';
   const rows = [
     ['Full Name', String(c.name || '').toUpperCase()],
@@ -93,7 +92,6 @@ function verifyHtml(c, { backendBase }) {
 </style></head><body>
   <div class="card">
     ${fields}
-    <a class="btn" href="${pdf}" target="_blank" rel="noopener">Download PDF</a>
     <h2>Your Certificate is Verified</h2>
     <div class="tick" aria-hidden="true">
       <svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="48" fill="#16a34a"/>
