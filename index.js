@@ -477,9 +477,22 @@ app.get('/api/academy/students', studentOnly, async (req, res) => {
     const counts = mine.reduce((a, r) => {
       const k = r.status || 'pending'; a[k] = (a[k] || 0) + 1; return a;
     }, {});
+    /* Certificate applications bhi saath — academy ko pata rahe kis student ka
+       certificate pending / approved hai. */
+    const ids = new Set(mine.map(r => r.id));
+    const allCerts = await store.find('certificates');
+    const perStudent = {};
+    const certSummary = { total: 0, pending: 0, issued: 0, rejected: 0 };
+    for (const c of allCerts) {
+      if (!ids.has(c.registrationId)) continue;
+      const st = c.status || 'pending';
+      const box = perStudent[c.registrationId] || (perStudent[c.registrationId] = { total: 0, pending: 0, issued: 0, rejected: 0 });
+      box.total++; box[st] = (box[st] || 0) + 1;
+      certSummary.total++; certSummary[st] = (certSummary[st] || 0) + 1;
+    }
     res.json({
-      ok: true, academy: name, total: mine.length, counts,
-      students: mine.map(publicRegistration),
+      ok: true, academy: name, total: mine.length, counts, certSummary,
+      students: mine.map(r => ({ ...publicRegistration(r), certificates: perStudent[r.id] || { total: 0, pending: 0, issued: 0, rejected: 0 } })),
     });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message || 'Could not load students.' });
@@ -578,12 +591,66 @@ app.post('/api/registrations', adminOnly, async (req, res) => {
   }
 });
 
+/* ================= academy-wise grouping (admin dashboard) =================
+   Har academy ke neeche us ke students + certificate applications. Admin ko
+   ek nazar me dikhta hai kis academy ne kitne student bheje, kitne pending /
+   approved hain aur kitne certificate apply hue. */
+app.get('/api/admin/academy-groups', adminOnly, async (req, res) => {
+  try {
+    const withStudents = String(req.query.withStudents || '') === '1';
+    const [regs, certs, academyAccounts] = await Promise.all([
+      store.find('registrations', { type: 'student' }),
+      store.find('certificates'),
+      store.find('registrations', { type: 'academy' }),
+    ]);
+    const keyOf = (r) => String(r.academy || '').trim() || '(No academy)';
+    const map = new Map();
+    const bucket = () => ({ total: 0, pending: 0, approved: 0, rejected: 0 });
+    for (const r of regs) {
+      const k = keyOf(r);
+      if (!map.has(k)) map.set(k, { academy: k, students: [], counts: bucket(), certs: bucket() });
+      const g = map.get(k);
+      const st = r.status || 'pending';
+      g.students.push(r);
+      g.counts.total++; if (g.counts[st] !== undefined) g.counts[st]++;
+    }
+    const perStudent = {};
+    for (const c of certs) {
+      const k = String(c.academyName || c.academy || '').trim() || '(No academy)';
+      const g = map.get(k); if (!g) continue;
+      const st = c.status || 'pending';
+      g.certs.total++; if (g.certs[st] !== undefined) g.certs[st]++;
+      const box = perStudent[c.registrationId] || (perStudent[c.registrationId] = bucket());
+      box.total++; if (box[st] !== undefined) box[st]++;
+    }
+    const groups = [...map.values()].map(g => {
+      const acc = academyAccounts.find(a => sameAcademy(academyOfName(a), g.academy) || sameAcademy(a.name, g.academy));
+      return {
+        academy: g.academy,
+        counts: g.counts,
+        certs: g.certs,
+        account: acc ? { id: acc.id, name: acc.name, email: acc.email, status: acc.status } : null,
+        students: withStudents
+          ? g.students
+              .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+              .map(r => ({ ...publicRegistration(r), certificates: perStudent[r.id] || bucket() }))
+          : undefined,
+      };
+    }).sort((a, b) => b.counts.total - a.counts.total || a.academy.localeCompare(b.academy));
+    res.json({ ok: true, total: groups.length, groups });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message || 'Could not group academies.' });
+  }
+});
+
 app.get('/api/registrations', adminOnly, async (req, res) => {
   try {
     const filter = {};
     if (req.query.status) filter.status = String(req.query.status);
     const wantType = String((req.query && req.query.type) || '').toLowerCase();
     if (wantType) filter.type = wantType;
+    const wantAcademy = String((req.query && req.query.academy) || '').trim();
+    if (wantAcademy) filter.academy = wantAcademy;
 
     const [page, counts] = await Promise.all([
       store.findPage('registrations', filter, {
@@ -710,10 +777,11 @@ app.post('/api/login', async (req, res) => {
       ? 'academy' : 'student';
     const all = await store.find('registrations', { email });
     const row = all.find(r => (r.type || 'student') === role) || all[0];
-    if (!row) return res.status(401).json({ ok: false, error: 'No account found for this email.' });
+    if (!row) return res.status(200).json({ ok: false, code: 'NO_ACCOUNT',
+      error: 'No account found for this email. Apply for a course, or use "Become an ATP" to create an academy account.' });
     if ((row.type || 'student') !== role) {
-      return res.status(403).json({
-        ok: false, status: 'wrong-type',
+      return res.status(200).json({
+        ok: false, code: 'WRONG_TYPE', status: 'wrong-type',
         error: role === 'academy'
           ? 'This email belongs to a Student account. Use the student sign-in page.'
           : 'This email belongs to an Academy account. Sign in from the ATP portal.',
@@ -721,22 +789,23 @@ app.post('/api/login', async (req, res) => {
     }
 
     if (row.status === 'pending') {
-      return res.status(403).json({
-        ok: false, status: 'pending',
+      return res.status(200).json({
+        ok: false, code: 'PENDING', status: 'pending',
         error: 'Your application is still waiting for admin approval. The password is emailed once it is approved.',
       });
     }
     if (row.status === 'rejected') {
-      return res.status(403).json({
-        ok: false, status: 'rejected',
+      return res.status(200).json({
+        ok: false, code: 'REJECTED', status: 'rejected',
         error: 'Your application was rejected by an admin.' + (row.rejectReason ? ` Wajah: ${row.rejectReason}` : ''),
       });
     }
     if (row.status !== 'approved' || !row.passwordHash) {
-      return res.status(403).json({ ok: false, status: row.status || 'unknown', error: 'This account is not approved.' });
+      return res.status(200).json({ ok: false, code: 'NOT_APPROVED', status: row.status || 'unknown', error: 'This account is not approved yet.' });
     }
     const ok = await bcrypt.compare(password, row.passwordHash);
-    if (!ok) return res.status(401).json({ ok: false, error: 'Wrong email or password.' });
+    if (!ok) return res.status(200).json({ ok: false, code: 'BAD_PASSWORD',
+      error: 'Wrong email or password. Use the password from your approval email.' });
 
     const token = sign({
       role: 'student', sub: row.id, email: row.email, name: row.name, course: row.course,
