@@ -30,6 +30,16 @@ const courseCatalog = require('./src/courses');
 const cloud = require('./src/cloudinary');
 const { sign, adminOnly, studentOnly, selfOrAdmin } = require('./src/auth');
 
+/* ---------------------------------------------------------------- academy
+   Ek academy account sirf apne students dekhe/deal kare. Student ka `academy`
+   field us academy ke naam se match hota hai (case/space ignore). */
+const academyOfName = (row) => String(
+  (row && (row.type === 'academy' ? (row.academy || row.name) : (row.academy || ''))) || ''
+).trim();
+const sameAcademy = (a, b) =>
+  String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase() && String(a || '').trim() !== '';
+
+
 const app = express();
 app.set('trust proxy', 1);
 
@@ -445,6 +455,129 @@ app.post('/api/admin/login', async (req, res) => {
 /* =====================================================================
    3. ADMIN — registrations (students)
    ===================================================================== */
+/* ---------------------------------------------------------- academy panel
+   Academy login karke apne students khud register kar sakti hai. Har student
+   usi academy ke naam se tag hota hai, is liye academy ko sirf apne students
+   dikhte hain aur admin panel me bhi usi academy ke neeche aate hain. */
+async function accountOf(req) {
+  const row = await store.findOne('registrations', { id: req.student.sub });
+  return row || null;
+}
+
+app.get('/api/academy/students', studentOnly, async (req, res) => {
+  try {
+    const me = await accountOf(req);
+    if (!me) return res.status(404).json({ ok: false, error: 'Account not found.' });
+    if ((me.type || 'student') !== 'academy') {
+      return res.status(403).json({ ok: false, error: 'Only an academy account has students.' });
+    }
+    const name = academyOfName(me);
+    const all = await store.find('registrations', { type: 'student' });
+    const mine = all.filter(r => sameAcademy(r.academy, name));
+    const counts = mine.reduce((a, r) => {
+      const k = r.status || 'pending'; a[k] = (a[k] || 0) + 1; return a;
+    }, {});
+    res.json({
+      ok: true, academy: name, total: mine.length, counts,
+      students: mine.map(publicRegistration),
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message || 'Could not load students.' });
+  }
+});
+
+app.post('/api/academy/students', studentOnly, async (req, res) => {
+  try {
+    const me = await accountOf(req);
+    if (!me) return res.status(404).json({ ok: false, error: 'Account not found.' });
+    if ((me.type || 'student') !== 'academy') {
+      return res.status(403).json({ ok: false, error: 'Only an academy account can add students.' });
+    }
+    if (me.status !== 'approved') {
+      return res.status(403).json({ ok: false, error: 'Your academy account is not approved yet.' });
+    }
+    const b = req.body || {};
+    const name = String(b.name || '').trim();
+    const email = String(b.email || '').trim().toLowerCase();
+    const course = String(b.course || '').trim();
+    if (!name) return res.status(400).json({ ok: false, error: 'Student name is required.' });
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return res.status(400).json({ ok: false, error: 'A valid email is required.' });
+    if (!course) return res.status(400).json({ ok: false, error: 'Course is required.' });
+
+    const dupe = (await store.find('registrations', { email })).filter(r => (r.type || 'student') === 'student');
+    if (dupe.length) return res.status(409).json({ ok: false, error: 'This student email is already registered.' });
+
+    const row = await store.insert('registrations', {
+      name, email, course,
+      dob: String(b.dob || '').trim(),
+      phone: String(b.phone || '').trim(),
+      type: 'student', accountType: 'student',
+      academy: academyOfName(me),
+      status: 'pending', passwordHash: null,
+      createdBy: me.id, createdByEmail: me.email,
+      courseGroup: courseCatalog.groupKeyFor(course),
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    });
+    res.json({ ok: true, registration: publicRegistration(row) });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message || 'Could not add the student.' });
+  }
+});
+
+/* Admin "Add Student / Add Academy": dashboard se seedha record banao.
+   status pending (default) ya approved — approve karne par password email hota hai. */
+app.post('/api/registrations', adminOnly, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const name = String(b.name || '').trim();
+    const email = String(b.email || '').trim().toLowerCase();
+    const course = String(b.course || '').trim();
+    const type = b.type === 'academy' ? 'academy' : 'student';
+    const status = ['pending', 'approved', 'rejected'].includes(b.status) ? b.status : 'pending';
+    if (!name) return res.status(400).json({ ok: false, error: 'Name is required.' });
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return res.status(400).json({ ok: false, error: 'A valid email is required.' });
+    if (!course) return res.status(400).json({ ok: false, error: 'Course is required.' });
+    if (store.findOne) {
+      const dup = (await store.find('registrations', { email })).filter(r => (r.type || 'student') === type);
+      if (dup.length) return res.status(409).json({ ok: false, error: 'This email is already registered as a ' + type + '.' });
+    }
+    const row = await store.insert('registrations', {
+      name, email, course, type, accountType: type, status,
+      dob: String(b.dob || '').trim(),
+      phone: String(b.phone || '').trim(),
+      academy: type === 'academy' ? String(b.academy || name).trim() : String(b.academy || '').trim(),
+      passwordHash: null,
+      createdBy: 'admin',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    /* Admin ne "Approved now" chuna -> password banao, hash karo, email bhejo.
+       Warna login block rehta (passwordHash null). */
+    if (status === 'approved') {
+      const pw = randomPassword();
+      const hash = await bcrypt.hash(pw, 10);
+      const upd = await store.update('registrations', { id: row.id }, {
+        status: 'approved', passwordHash: hash, mustChangePassword: true,
+        approvedAt: new Date().toISOString(),
+      });
+      const loginUrl = `${siteBase()}/${type === 'academy' ? 'BecomeATP' : 'login'}`;
+      const msg = mailer.credentialsEmail({
+        name: upd.name, course: upd.course, email: upd.email, password: pw, loginUrl,
+        academy: type === 'academy' ? '' : String(upd.academy || ''),
+      });
+      const mail = await mailer.safeSend({ to: upd.email, ...msg });
+      return res.json({
+        ok: true, registration: publicRegistration(upd),
+        credentials: { email: upd.email, password: pw, loginUrl, sent: !!mail.delivered, mail },
+      });
+    }
+    res.json({ ok: true, registration: row });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message || 'Could not add the record.' });
+  }
+});
+
 app.get('/api/registrations', adminOnly, async (req, res) => {
   try {
     const filter = {};
@@ -607,6 +740,8 @@ app.post('/api/login', async (req, res) => {
 
     const token = sign({
       role: 'student', sub: row.id, email: row.email, name: row.name, course: row.course,
+      accountType: row.type || 'student',
+      academy: row.type === 'academy' ? academyOfName(row) : String(row.academy || '').trim(),
     });
     res.json({
       ok: true, token, type: row.type || 'student',

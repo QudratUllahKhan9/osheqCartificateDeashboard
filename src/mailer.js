@@ -44,7 +44,7 @@ const row = (label, value) =>
    <td style="padding:8px 14px;font-size:13px;border-bottom:1px solid #f0e3d1">${value}</td></tr>`;
 
 /* ------------------------------------------------ registration approved */
-function credentialsEmail({ name, course, email, password, loginUrl }) {
+function credentialsEmail({ name, course, email, password, loginUrl, academy }) {
   const subject = 'OSHEQ registration approved — your login details';
   const text = `Hello ${name},
 
@@ -66,6 +66,7 @@ Please sign in and change your password after the first login.
       ${row('Email', email)}
       ${row('Password', `<code style="background:#f5e9d8;padding:2px 8px;border-radius:4px">${password}</code>`)}
       ${row('Course', course || '—')}
+      ${academy ? row('Academy', academy) : ''}
     </table>
     <p style="font-size:13px;color:#9c8066">Pehli login ke baad password zaroor change do.</p>
     <p style="margin-top:18px"><a href="${loginUrl}" style="background:#ae5536;color:#fff8ef;padding:11px 20px;border-radius:8px;text-decoration:none;font-size:13px">Open portal</a></p>`);

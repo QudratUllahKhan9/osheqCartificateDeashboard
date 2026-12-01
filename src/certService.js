@@ -50,73 +50,59 @@ async function qrFor(url) {
 /* Verify page — same artwork, same positions as the PDF, so it looks identical. */
 function verifyHtml(c, { backendBase }) {
   const tplKey = c.template === 'oshas' ? 'oshas' : 'osheq';
-  const bg = tplKey === 'oshas' ? `/assets/oshas-bg.jpg` : `/assets/bg_clean2.jpg`;
-  /* 1.pdf (OSHAS) ke serif positions/colors; warna OSHEQ ka green design. */
-  const TPL_CSS = tplKey === 'oshas'
-    ? `.f.name{top:37.4%;font-family:'Liberation Serif',Georgia,'Times New Roman',serif;font-weight:700;color:#15986A;font-size:4.9cqw}
-  .f.course{top:54.4%;font-family:'Liberation Serif',Georgia,serif;color:#15986A;font-weight:400;font-size:2.3cqw}
-  .f.provider{top:62.0%;font-family:'Liberation Serif',Georgia,serif;font-weight:700;color:#000000;font-size:2.7cqw}
-  .f.dated{top:67.6%;font-family:'Liberation Serif',Georgia,serif;font-weight:400;color:#000000;font-size:1.95cqw}
-  .f.certno{top:71.9%;font-family:'Liberation Serif',Georgia,serif;font-weight:400;color:#000000;font-size:1.95cqw}`
-    : `.f.name{top:39.52%;font-family:'EB Garamond',Georgia,serif;font-weight:700;color:#15986A;font-size:4.82cqw}
-  .f.course{top:54.94%;font-family:Montserrat,'Segoe UI',sans-serif;font-weight:600;font-size:2.35cqw}
-  .f.provider{top:62.87%;font-family:Montserrat,'Segoe UI',sans-serif;font-weight:600;font-size:2.73cqw}
-  .f.dated{top:68.34%;font-family:Montserrat,'Segoe UI',sans-serif;font-weight:500;font-size:1.92cqw}
-  .f.certno{top:72.65%;font-family:Montserrat,'Segoe UI',sans-serif;font-weight:500;font-size:1.92cqw}`;
-  const qr = `${backendBase}/api/qr/${encodeURIComponent(c.certNo)}?v=${encodeURIComponent(c.certNo)}`;
   const pdf = `${backendBase}/api/pdf/${encodeURIComponent(c.certNo)}`;
-  const png = `${backendBase}/api/preview/${encodeURIComponent(c.certNo)}`;
+  const provider = c.provider || c.academy || 'Safety Solution Pvt Ltd.';
+  const rows = [
+    ['Full Name', String(c.name || '').toUpperCase()],
+    ['Certificate No', c.certNo],
+    ['Course Name', c.course || '\u2014'],
+    ['Date', c.dateText || ''],
+    ['ATP', provider],
+  ];
+  const fields = rows.map(([k, v]) => `
+        <label class="f"><span>${esc(k)}</span>
+          <input readonly value="${esc(v)}"></label>`).join('');
+  const serif = tplKey === 'oshas'
+    ? "'Liberation Serif',Georgia,'Times New Roman',serif"
+    : "'Playfair Display',Georgia,'Times New Roman',serif";
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Certificate ${esc(c.certNo)} — OSHEQ</title>
+<title>Certificate ${esc(c.certNo)} — Verified | OSHEQ</title>
 <style>
-  :root { --green:#0b6b45; --ink:#1a1a1a; }
-  *{box-sizing:border-box} body{margin:0;font-family:'Montserrat',Segoe UI,Arial,sans-serif;background:#eef2ef;color:var(--ink)}
-  .wrap{max-width:980px;margin:0 auto;padding:20px}
-  .bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:14px}
-  .badge{display:inline-flex;gap:8px;align-items:center;background:#e6f6ec;color:#0b6b45;border:1px solid #b7e2c6;
-         padding:8px 14px;border-radius:999px;font-weight:700;font-size:14px}
-  .actions{display:flex;gap:8px;flex-wrap:wrap}
-  .btn{padding:10px 16px;border-radius:10px;border:1px solid #cfd8d2;background:#fff;color:#134;text-decoration:none;
-       font-weight:600;font-size:14px}
-  .btn.primary{background:var(--green);color:#fff;border-color:var(--green)}
-  /* A4 sheet: 794x1123 at 96dpi, scaled with a transform-free fluid width */
-  .sheet{position:relative;width:100%;max-width:794px;margin:0 auto;aspect-ratio:794/1123;
-         background:#fff url('${bg}') center/100% 100% no-repeat;border-radius:10px;
-         box-shadow:0 10px 30px rgba(12,50,35,.14);overflow:hidden;container-type:inline-size}
-  .f{position:absolute;left:0;right:0;text-align:center;transform:translateY(-100%);line-height:1.1}
-  ${TPL_CSS}
-  .qr{position:absolute;left:${tplKey === 'oshas' ? '5.5' : '6.17'}%;top:${tplKey === 'oshas' ? '82.4' : '82.7'}%;width:${tplKey === 'oshas' ? '16.4' : '13.2'}%;background:#fff}
-  .qr img{width:100%;display:block;image-rendering:pixelated;image-rendering:crisp-edges}
-  .rule{top:41.0%;position:absolute;left:8%;width:84%;border-top:1px solid #8A9B99}
-  .meta{background:#fff;border-radius:12px;padding:16px;margin-top:16px;font-size:14px;line-height:1.7}
-  .meta b{color:#0b6b45}
-  @media (max-width:520px){ .wrap{padding:12px} .badge{font-size:12px;padding:6px 10px} .btn{padding:9px 12px;font-size:13px} }
+  *{box-sizing:border-box}
+  body{margin:0;background:#eef1f6;color:#44536b;
+       font-family:'Segoe UI',Tahoma,Arial,sans-serif;display:flex;justify-content:center;
+       padding:36px 16px 60px;min-height:100vh}
+  .card{width:100%;max-width:520px;background:#fff;border-radius:14px;
+        box-shadow:0 10px 30px rgba(17,38,66,.10);padding:26px 24px 30px;height:fit-content}
+  .f{display:block;margin-bottom:14px}
+  .f span{display:block;font-size:.95rem;font-weight:700;color:#16365f;margin-bottom:7px}
+  .f input{width:100%;padding:12px 13px;border:1px solid #c9d3e2;border-radius:6px;
+           background:#fff;color:#44536b;font-size:.95rem;font-family:inherit}
+  .btn{display:inline-flex;align-items:center;justify-content:center;margin:4px 0 6px;
+       padding:12px 22px;background:#0b6b45;color:#fff;border:0;border-radius:6px;
+       font-size:.95rem;font-weight:700;text-decoration:none}
+  h2{margin:14px 0 8px;text-align:center;font-family:${serif};font-size:1.5rem;
+     font-weight:700;color:#16a34a;letter-spacing:.01em}
+  .tick{width:108px;margin:6px auto 14px}
+  .tick svg{width:100%;display:block}
+  .back{display:flex;align-items:center;justify-content:center;gap:8px;color:#5c6f8c;
+        font-size:.93rem;font-weight:600;text-decoration:none;padding:8px 10px}
+  @media (max-width:520px){body{padding:20px 12px 40px}.card{padding:20px 16px 24px}
+    h2{font-size:1.25rem}.tick{width:88px}}
 </style></head><body>
-<div class="wrap">
-  <div class="bar">
-    <span class="badge">&#10003; VERIFIED CERTIFICATE</span>
-    <div class="actions">
-      <span class="btn ghost">Verified from OSHEQ records</span>
+  <div class="card">
+    ${fields}
+    <a class="btn" href="${pdf}" target="_blank" rel="noopener">Download PDF</a>
+    <h2>Your Certificate is Verified</h2>
+    <div class="tick" aria-hidden="true">
+      <svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="48" fill="#16a34a"/>
+        <path d="M28 52 L44 68 L74 34" fill="none" stroke="#fff" stroke-width="9"
+              stroke-linecap="round" stroke-linejoin="round"/></svg>
     </div>
+    <a class="back" href="${backendBase}/verify">&#8592; Verify another Certificate</a>
   </div>
-  <div class="sheet">
-    <div class="f name">${esc(c.name)}</div>
-    ${c.course ? `<div class="f course">${esc(c.course)}</div>` : ''}
-    <div class="f provider">${esc(c.provider || 'Safety Solution Pvt Ltd.')}</div>
-    <div class="f dated">${tplKey === 'oshas' ? 'DATED : ' : 'DATED: '}${esc(c.dateText)}</div>
-    <div class="f certno">${tplKey === 'oshas' ? 'CERTIFICATE NO : ' : 'CERTIFICATE NO: '}${esc(c.certNo)}</div>
-    ${tplKey === 'oshas' ? '<div class="rule"></div>' : ''}
-    <div class="qr"><img src="${qr}" alt="verify QR"></div>
-  </div>
-  <div class="meta">
-    <div><b>Name:</b> ${esc(c.name)}</div>
-    <div><b>Certificate No:</b> ${esc(c.certNo)}</div>
-    <div><b>Course:</b> ${esc(c.course || '—')}</div>
-    <div><b>Issued:</b> ${esc(c.dateText)}</div>
-    <div><b>Issued by:</b> ${esc(c.provider || 'Safety Solution Pvt Ltd.')}</div>
-  </div>
-</div></body></html>`;
+</body></html>`;
 }
 
 function notFoundHtml(id) {

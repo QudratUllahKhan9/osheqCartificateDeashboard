@@ -67,7 +67,7 @@ const TEMPLATES = {
   osheq: {
     key: 'osheq',
     label: 'OSHEQ Completion',
-    bg: 'cert-bg.jpg',
+    bg: 'cert-bg-uhd.jpg',
     author: 'OSHEQ',
     fields: [
       /* Attached image ka apna typography (master design):
@@ -84,7 +84,7 @@ const TEMPLATES = {
   oshas: {
     key: 'oshas',
     label: 'Standard (uploaded image design)',
-    bg: 'oshas-bg-hi.jpg',
+    bg: 'oshas-bg-uhd.jpg',
     author: 'OSHEQ',
     /* Uploaded image design: teal artwork, serif name, sans meta lines.
        Baselines taken from the image bands (1024 px tall -> x0.8222 pt). */
@@ -240,7 +240,7 @@ async function buildPdf(data) {
 
 /* ------------------------------------------------------------------ PNG ---- */
 
-const PNG_SCALE = 2;
+const PNG_SCALE = Number(process.env.CERT_PNG_SCALE || 4.17);  /* A4 -> 2480x3508 = full HD+ */
 let pngReady = null;
 
 function pngFonts() {
