@@ -66,40 +66,39 @@ const fontFor = (f, text) => {
 const TEMPLATES = {
   osheq: {
     key: 'osheq',
-    label: 'OSHEQ Completion',
-    bg: 'cert-bg-uhd.jpg',
+    label: 'OSHEQ · First Aid design',
+    bg: 'cert-bg-uhd-v3.jpg',
     author: 'OSHEQ',
+    /* Serif typography (Times metrics, embedded locally) — same family on every
+       line so the certificate reads clean; baselines are the tuned layout bands. */
     fields: [
-      /* Attached image ka apna typography (master design):
-         name  = EB Garamond Bold 28.69 green, baqi lines Montserrat. */
-      { key: 'name',     baseline: 332.70, size: 28.69, font: 'garamondBold', color: '#15986A', maxW: 470, min: 13 },
-      { key: 'course',   baseline: 462.50, size: 14.00, font: 'montSemiBold', color: '#000000', maxW: 486, min: 7.5 },
-      { key: 'provider', baseline: 529.28, size: 16.23, font: 'montSemiBold', color: '#000000', maxW: 470, min: 9 },
-      { key: 'dated',    baseline: 575.34, size: 11.44, font: 'montMedium',   color: '#000000', maxW: 470, min: 7, prefix: 'DATED: ' },
-      { key: 'certno',   baseline: 611.66, size: 11.44, font: 'montMedium',   color: '#000000', maxW: 470, min: 7, prefix: 'CERTIFICATE NO: ' },
+      { key: 'name',     baseline: 334.00, size: 30.00, font: 'serifBold',    color: '#15986A', maxW: 466, min: 13 },
+      { key: 'course',   baseline: 462.50, size: 15.20, font: 'serifBold',    color: '#111111', maxW: 480, min: 8 },
+      { key: 'provider', baseline: 529.28, size: 17.60, font: 'serifRegular', color: '#111111', maxW: 470, min: 9 },
+      { key: 'dated',    baseline: 575.34, size: 12.60, font: 'serifRegular', color: '#111111', maxW: 470, min: 7, prefix: 'DATED : ' },
+      { key: 'certno',   baseline: 611.66, size: 12.60, font: 'serifRegular', color: '#111111', maxW: 470, min: 7, prefix: 'CERTIFICATE NO : ' },
     ],
-    qr: { left: 36.00, top: 672.00, size: 112.00, pad: 8,
-          plate: { fill: '#FFFFFF', border: '#123F47', width: 0.6 } },
+    /* QR sits exactly inside the green frame printed in the artwork. */
+    qr: { left: 38.40, top: 697.30, size: 76.80, pad: 2.60,
+          plate: { fill: '#FFFFFF' } },
   },
   oshas: {
     key: 'oshas',
-    label: 'Standard (uploaded image design)',
-    bg: 'oshas-bg-uhd.jpg',
+    label: 'OSHEQ / OSHAS · Standard design (all other courses)',
+    bg: 'oshas-bg-uhd-v3.jpg',
     author: 'OSHEQ',
-    /* Uploaded image design: teal artwork, serif name, sans meta lines.
-       Baselines taken from the image bands (1024 px tall -> x0.8222 pt). */
     fields: [
-      /* Layout = image 2 (same bands), COLOURS = certificate 1 (OSHEQ green):
-         name green #15986A, every meta line plain black. */
-      { key: 'name',     baseline: 333.50, size: 30.00, font: 'serifBold',    color: '#15986A', maxW: 470, min: 14 },
-      { key: 'course',   baseline: 468.00, size: 14.60, font: 'serifRegular', color: '#15986A', maxW: 470, min: 9 },
-      { key: 'provider', baseline: 533.00, size: 17.60, font: 'serifBold',    color: '#000000', maxW: 450, min: 10 },
-      { key: 'dated',    baseline: 577.00, size: 12.60, font: 'serifRegular',  color: '#000000', maxW: 450, min: 8, prefix: 'DATED: ' },
-      { key: 'certno',   baseline: 613.50, size: 12.60, font: 'serifRegular',  color: '#000000', maxW: 450, min: 8, prefix: 'CERTIFICATE NO: ' },
+      { key: 'name',     baseline: 335.00, size: 30.00, font: 'serifBold',    color: '#15986A', maxW: 470, min: 14 },
+      { key: 'course',   baseline: 470.00, size: 15.20, font: 'serifBold',    color: '#15986A', maxW: 470, min: 9 },
+      { key: 'provider', baseline: 535.00, size: 17.60, font: 'serifBold',    color: '#000000', maxW: 450, min: 10 },
+      { key: 'dated',    baseline: 579.00, size: 12.60, font: 'serifRegular',  color: '#000000', maxW: 450, min: 8, prefix: 'DATED : ' },
+      { key: 'certno',   baseline: 615.50, size: 12.60, font: 'serifRegular',  color: '#000000', maxW: 450, min: 8, prefix: 'CERTIFICATE NO : ' },
     ],
-    /* Image design me name ke neeche ek patli horizontal line hoti hai. */
-    rule: { x1: 0.080, x2: 0.920, top: 345.30, thickness: 0.9, color: '#8A9B99' },
-    qr: { left: 30.00, top: 700.00, size: 86.00, pad: 3 },
+    rule: { x1: 0.080, x2: 0.920, top: 347.00, thickness: 0.9, color: '#8A9B99' },
+    /* Exact box of the QR that was printed in the artwork; the artwork copy is
+       erased in the v3 background, so this is a clean, unclipped square. */
+    qr: { left: 42.01, top: 703.65, size: 68.64, pad: 2.20,
+          plate: { fill: '#FFFFFF' } },
   },
 };
 
@@ -212,10 +211,10 @@ async function buildPdf(data) {
   if (tpl.qr && tpl.qr.plate) {
     const pl = tpl.qr.plate;
     const px = tpl.qr.left, py = PAGE_H - (tpl.qr.top + tpl.qr.size);
+    const border = pl.border && pl.width ? { borderColor: hex(pl.border), borderWidth: pl.width } : {};
     page.drawRectangle({
       x: px, y: py, width: tpl.qr.size, height: tpl.qr.size,
-      color: hex(pl.fill),
-      borderColor: hex(pl.border), borderWidth: pl.width,
+      color: hex(pl.fill), ...border,
     });
   }
 
@@ -290,13 +289,13 @@ async function buildPng(data) {
     data.providerSerif && f.key === 'provider' ? { ...f, font: 'serifRegular' } : f
   ));
 
-  if (tpl.rule && typeof page !== 'undefined') {
-    page.drawLine({
-      start: { x: tpl.rule.x1 * PAGE_W, y: PAGE_H - tpl.rule.top },
-      end: { x: tpl.rule.x2 * PAGE_W, y: PAGE_H - tpl.rule.top },
-      thickness: tpl.rule.thickness,
-      color: hex(tpl.rule.color),
-    });
+  if (tpl.rule) {
+    ctx.strokeStyle = tpl.rule.color;
+    ctx.lineWidth = Math.max(1, tpl.rule.thickness * S);
+    ctx.beginPath();
+    ctx.moveTo(tpl.rule.x1 * PAGE_W * S, tpl.rule.top * S);
+    ctx.lineTo(tpl.rule.x2 * PAGE_W * S, tpl.rule.top * S);
+    ctx.stroke();
   }
 
   for (const f of fields) {
@@ -322,6 +321,10 @@ async function buildPng(data) {
     const q = tpl.qr;
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(q.left * S, q.top * S, q.size * S, q.size * S);
+    if (q.plate && q.plate.border) {
+      ctx.strokeStyle = q.plate.border; ctx.lineWidth = Math.max(1, (q.plate.width || 0.6) * S);
+      ctx.strokeRect(q.left * S, q.top * S, q.size * S, q.size * S);
+    }
     ctx.drawImage(qrf, (q.left + q.pad) * S, (q.top + q.pad) * S, (q.size - q.pad * 2) * S, (q.size - q.pad * 2) * S);
   }
 

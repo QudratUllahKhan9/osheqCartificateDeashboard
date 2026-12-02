@@ -900,6 +900,66 @@ function publicCertificate(c) {
 }
 
 /** Student asks for a certificate — prefilled from the registration record. */
+/* ------- academy apne students ko ACCEPT / REJECT kare (sirf apne, sirf pending) */
+async function academyOwnStudent(req) {
+  const me = await accountOf(req);
+  if (!me) return { error: { code: 404, msg: 'Account not found.' } };
+  if ((me.type || 'student') !== 'academy') return { error: { code: 403, msg: 'Only an academy account can do this.' } };
+  if (me.status !== 'approved') return { error: { code: 403, msg: 'Your academy account is not approved yet.' } };
+  const row = await store.findOne('registrations', { id: req.params.id });
+  if (!row) return { error: { code: 404, msg: 'Student not found.' } };
+  if (!sameAcademy(row.academy, academyOfName(me))) {
+    return { error: { code: 403, msg: 'This student belongs to another academy.' } };
+  }
+  return { me, row };
+}
+
+app.post('/api/academy/students/:id/approve', studentOnly, async (req, res) => {
+  try {
+    const got = await academyOwnStudent(req);
+    if (got.error) return res.status(got.error.code).json({ ok: false, error: got.error.msg });
+    const { me, row } = got;
+    if (row.status === 'approved') {
+      return res.json({ ok: true, already: true, registration: publicRegistration(row) });
+    }
+    const pw = randomPassword();
+    const hash = await bcrypt.hash(pw, 10);
+    const upd = await store.update('registrations', { id: row.id }, {
+      status: 'approved', passwordHash: hash, mustChangePassword: true,
+      approvedBy: me.email, approvedAt: new Date().toISOString(),
+      approvedByAcademy: academyOfName(me), rejectReason: '',
+      updatedAt: new Date().toISOString(),
+    });
+    let mail = { delivered: false };
+    try {
+      mail = await mailer.credentialsEmail({
+        to: row.email, name: row.name, password: pw,
+        loginUrl: siteBase() + '/login', course: row.course,
+        academy: academyOfName(me),
+      });
+    } catch (e) { console.error('[academy/approve/mail]', e.message); }
+    res.json({
+      ok: true, registration: publicRegistration(upd || row),
+      credentials: { password: pw, sent: !!(mail && mail.delivered) },
+    });
+  } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
+app.post('/api/academy/students/:id/reject', studentOnly, async (req, res) => {
+  try {
+    const got = await academyOwnStudent(req);
+    if (got.error) return res.status(got.error.code).json({ ok: false, error: got.error.msg });
+    const { me, row } = got;
+    const reason = String((req.body && req.body.reason) || '').trim();
+    const upd = await store.update('registrations', { id: row.id }, {
+      status: 'rejected', rejectReason: reason, passwordHash: null,
+      rejectedBy: me.email, rejectedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    res.json({ ok: true, registration: publicRegistration(upd || row) });
+  } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
 app.post('/api/certificates/request', studentOnly, async (req, res) => {
   try {
     const row = await store.findOne('registrations', { id: req.student.sub });
@@ -1087,6 +1147,113 @@ function sendPdfFile(res, file, certNo) {
 }
 
 /** Admin approves -> PDF + QR + email. */
+
+/* ------------------------------------------------- admin direct certificate */
+/* Admin panel se seedha certificate: student ko request karna zaroori nahi.
+   Wahi pipeline (PDF + PNG + QR verify link + email) jo approval par chalti hai. */
+async function issueCertificateFor(req, row, body) {
+  const b = body || {};
+  let certNo = clean(b.certNo);
+  if (!certNo) {
+    do { certNo = String(Math.floor(10000000 + Math.random() * 89999999)); }
+    while (await store.findOne('certificates', { certNo }));
+  } else if (await store.findOne('certificates', { certNo })) {
+    const err = new Error(`Certificate number "${certNo}" already exists.`);
+    err.status = 409;
+    throw err;
+  }
+
+  const name = clean(b.name) || row.name;
+  const course = clean(b.course) || row.course;
+  const dateText = cert.formatDate(b.issueDate || new Date().toISOString().slice(0, 10));
+  const verifyUrl = verifyLink(certNo);
+  const qrDataUrl = await cert.qrFor(verifyUrl);
+
+  /* Design: admin ka chunao, warna course se (First Aid = OSHEQ, baqi = OSHAS). */
+  const template = clean(b.template) || courseCatalog.templateFor(course) || 'oshas';
+
+  const isAcademy = (row.accountType || row.type || 'student') === 'academy';
+  const providerLine = isAcademy
+    ? (row.academyName || row.academy || row.name)
+    : (clean(b.provider) || row.provider || provider());
+
+  const made = await cert.build({
+    name, course, template, provider: providerLine,
+    providerSerif: isAcademy, dateText, certNo, qrDataUrl,
+  });
+
+  let storage = 'local', pdfUrl = null, previewImageUrl = null, uploadError = null;
+  if (cloud.isConfigured()) {
+    try {
+      const p = await cloud.uploadPdf(made.pdfPath, certNo, { certNo, name, course, dateText, verifyUrl });
+      pdfUrl = p.secure_url; storage = 'cloudinary';
+      try {
+        const pv = await cloud.uploadPreview(made.pngPath, certNo, { certNo });
+        previewImageUrl = pv.secure_url || cloud.previewDisplayUrl(cloud.imgPublicId(certNo));
+      } catch (_) {}
+    } catch (e) { uploadError = e.message; }
+  }
+
+  const updated = await store.update('certificates', { id: row.id }, {
+    status: 'issued', certNo, name, course, dateText, verifyUrl, template,
+    provider: providerLine, storage, pdfUrl, previewImageUrl, uploadError,
+    issuedAt: new Date().toISOString(),
+    pdfBytes: made.pdfBytes,
+    issuedBy: (req.admin && req.admin.email) || 'admin',
+  });
+
+  const downloadUrl = `${backendBase(req)}/api/certificates/${row.id}/download`;
+  const loginUrl = `${siteBase()}/portal`;
+  const mail = await mailer.safeSend({
+    to: row.studentEmail || row.email,
+    ...mailer.certificateReadyEmail({ name, course, certNo, downloadUrl, verifyUrl, loginUrl }),
+  });
+
+  console.log('[cert] issued-direct', certNo, row.studentEmail || row.email);
+  return { updated, made, mail };
+}
+
+app.post('/api/admin/certificates', adminOnly, async (req, res) => {
+  try {
+    const b = req.body || {};
+    let reg = null;
+    if (clean(b.registrationId)) reg = await store.findOne('registrations', { id: clean(b.registrationId) });
+    if (!reg && clean(b.email)) reg = await store.findOne('registrations', { email: clean(b.email).toLowerCase() });
+    if (!reg) {
+      return res.status(404).json({ ok: false, error: 'Student record not found. Ask the student to register, or add the academy first.' });
+    }
+    if (!clean(b.course) && !reg.course) {
+      return res.status(400).json({ ok: false, error: 'Course is required.' });
+    }
+
+    const course = clean(b.course) || reg.course;
+    const already = await store.findOne('certificates', { registrationId: reg.id, course, status: 'issued' });
+    if (already && !b.allowDuplicate) {
+      return res.status(409).json({ ok: false, error: `A certificate for "${course}" is already issued (${already.certNo}).` });
+    }
+
+    const row = await store.insert('certificates', {
+      registrationId: reg.id,
+      accountType: reg.type || 'student',
+      academyName: reg.academy || '',
+      studentEmail: reg.email,
+      name: clean(b.name) || reg.name,
+      course,
+      dob: reg.dob || '',
+      template: clean(b.template) || courseCatalog.templateFor(course),
+      status: 'pending',
+      provider: provider(),
+      dateText: cert.formatDate(new Date().toISOString().slice(0, 10)),
+    });
+
+    const out = await issueCertificateFor(req, row, { ...b, course });
+    res.json({ ok: true, certificate: publicCertificate(out.updated), mail: out.mail });
+  } catch (e) {
+    console.error('[admin/cert-create]', e);
+    res.status(e.status || 500).json({ ok: false, error: e.message || 'Could not create the certificate.' });
+  }
+});
+
 app.post('/api/certificates/:id/approve', adminOnly, async (req, res) => {
   try {
     const row = await store.findOne('certificates', { id: req.params.id });
