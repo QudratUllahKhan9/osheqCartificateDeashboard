@@ -138,7 +138,7 @@ const REG_PROJECTION = {
   _id: 0, id: 1, name: 1, email: 1, dob: 1, course: 1, type: 1, academy: 1,
   phone: 1, status: 1, createdAt: 1, approvedAt: 1, rejectedAt: 1,
   rejectReason: 1, emailsSent: 1, passwordHash: 1, certificateGroup: 1,
-};
+  fatherName: 1, cnic: 1, phone: 1, source: 1 };
 const CERT_PROJECTION = {
   _id: 0, id: 1, certNo: 1, name: 1, studentEmail: 1, course: 1, template: 1,
   dob: 1, accountType: 1, academyName: 1, academy: 1, status: 1, createdAt: 1,
@@ -226,7 +226,10 @@ const publicRegistration = (r) => ({
   template: courseCatalog.templateFor(r.course || ''),
   type: r.type || 'student',
   academy: r.academy || '',
+  fatherName: r.fatherName || '',
+  cnic: r.cnic || '',
   phone: r.phone || '',
+  source: r.source || '',
   status: r.status || 'pending',
   createdAt: r.createdAt,
   approvedAt: r.approvedAt || null,
@@ -1213,23 +1216,60 @@ async function issueCertificateFor(req, row, body) {
   return { updated, made, mail };
 }
 
+/* Admin: certificate banao — chahe student ka record pehle se ho ya na ho.
+   Naya student ho to record khud ban jata hai (naam, father name, CNIC, DOB,
+   email, course) aur usi record par certificate + QR verify link issue hota hai. */
 app.post('/api/admin/certificates', adminOnly, async (req, res) => {
   try {
     const b = req.body || {};
+    const s = b.student || {};
+    const pick = (k) => clean(b[k]) || clean(s[k]);
+
+    const course = pick('course');
+    if (!course) return res.status(400).json({ ok: false, error: 'Course select karo.' });
+
     let reg = null;
     if (clean(b.registrationId)) reg = await store.findOne('registrations', { id: clean(b.registrationId) });
-    if (!reg && clean(b.email)) reg = await store.findOne('registrations', { email: clean(b.email).toLowerCase() });
-    if (!reg) {
-      return res.status(404).json({ ok: false, error: 'Student record not found. Ask the student to register, or add the academy first.' });
-    }
-    if (!clean(b.course) && !reg.course) {
-      return res.status(400).json({ ok: false, error: 'Course is required.' });
+
+    const email = (pick('email') || '').toLowerCase();
+    if (!reg && email) {
+      reg = await store.findOne('registrations', { email });
+      if (reg && (reg.type || 'student') !== 'student') reg = null;
     }
 
-    const course = clean(b.course) || reg.course;
+    const name = pick('name') || (reg && reg.name);
+    if (!name) return res.status(400).json({ ok: false, error: 'Student ka naam likho.' });
+
+    let studentCreated = false;
+    if (!reg) {
+      reg = await store.insert('registrations', {
+        name,
+        email: email || `no-email-${Date.now()}@osheq.local`,
+        fatherName: pick('fatherName') || '',
+        cnic: pick('cnic') || '',
+        phone: pick('phone') || '',
+        dob: normaliseDob(pick('dob')) || '',
+        course,
+        type: 'student',
+        accountType: 'student',
+        academy: pick('academy') || '',
+        status: 'approved',
+        passwordHash: null,
+        createdBy: 'admin',
+        source: 'admin-certificate',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      studentCreated = true;
+      console.log('[cert] new student record', reg.id, reg.email);
+    }
+
     const already = await store.findOne('certificates', { registrationId: reg.id, course, status: 'issued' });
     if (already && !b.allowDuplicate) {
-      return res.status(409).json({ ok: false, error: `A certificate for "${course}" is already issued (${already.certNo}).` });
+      return res.status(409).json({
+        ok: false,
+        error: `Is student ko "${course}" ka certificate pehle diya ja chuka hai (${already.certNo}).`,
+      });
     }
 
     const row = await store.insert('certificates', {
@@ -1237,7 +1277,7 @@ app.post('/api/admin/certificates', adminOnly, async (req, res) => {
       accountType: reg.type || 'student',
       academyName: reg.academy || '',
       studentEmail: reg.email,
-      name: clean(b.name) || reg.name,
+      name,
       course,
       dob: reg.dob || '',
       template: clean(b.template) || courseCatalog.templateFor(course),
@@ -1246,11 +1286,31 @@ app.post('/api/admin/certificates', adminOnly, async (req, res) => {
       dateText: cert.formatDate(new Date().toISOString().slice(0, 10)),
     });
 
-    const out = await issueCertificateFor(req, row, { ...b, course });
-    res.json({ ok: true, certificate: publicCertificate(out.updated), mail: out.mail });
+    const out = await issueCertificateFor(req, row, { ...b, course, name });
+    res.json({
+      ok: true,
+      certificate: publicCertificate(out.updated),
+      student: publicRegistration(reg),
+      studentCreated,
+      mail: out.mail,
+    });
   } catch (e) {
     console.error('[admin/cert-create]', e);
     res.status(e.status || 500).json({ ok: false, error: e.message || 'Could not create the certificate.' });
+  }
+});
+
+/* QR image (public) — admin preview aur verification page dono ke liye. */
+app.get('/api/qr/:certNo', async (req, res) => {
+  try {
+    const no = clean(req.params.certNo);
+    const c = no ? await store.findOne('certificates', { certNo: no }) : null;
+    const url = (c && (c.verifyUrl || cert.verifyUrlFor(c.certNo))) || cert.verifyUrlFor(no);
+    const buf = await cert.qrBuffer(url, 460);
+    res.set('Cache-Control', 'public, max-age=86400');
+    res.type('png').send(buf);
+  } catch (e) {
+    res.status(500).json({ ok: false, error: 'QR could not be made.' });
   }
 });
 

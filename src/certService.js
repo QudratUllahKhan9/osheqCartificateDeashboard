@@ -43,6 +43,13 @@ async function build(data) {
   return { pdfPath, pngPath, ...r };
 }
 
+async function qrBuffer(url, width = 420) {
+  return QRCode.toBuffer(String(url || ''), {
+    errorCorrectionLevel: 'M', margin: 1, width,
+    color: { dark: '#000000', light: '#FFFFFF' },
+  });
+}
+
 async function qrFor(url) {
   return QRCode.toDataURL(url, { errorCorrectionLevel: 'M', margin: 0, width: 1024, color: { dark: '#000000', light: '#00000000' } });
 }
@@ -112,4 +119,4 @@ h1{color:#b4232a;margin:0 0 8px;font-size:20px}p{color:#556;margin:0}.bad{displa
 <div class="c"><div class="bad">&#10007; NOT VERIFIED</div><h1>Certificate not found</h1><p>Is number ka koi certificate record not found: <b>${esc(id)}</b></p></div></body></html>`;
 }
 
-module.exports = { build, qrFor, verifyUrlFor, formatDate, verifyHtml, notFoundHtml, PDF_DIR, PNG_DIR, WORK };
+module.exports = { build, qrFor, qrBuffer, verifyUrlFor, formatDate, verifyHtml, notFoundHtml, PDF_DIR, PNG_DIR, WORK };

@@ -132,8 +132,19 @@ async function insertMany(collection, docs = []) {
 
 async function find(collection, query = {}, opts = {}) {
   if (mode === 'mongodb') {
-    let cur = driver.collection(collection).find(query, { projection: opts.projection || { _id: 0 } });
-    cur = cur.sort(opts.sort || { createdAt: -1 });
+    /* Certificates ke documents me PDF bytes hote hain (multi-MB), is liye
+       Mongo ka in-memory sort 32MB limit tor deta tha. Projection ho to pehle
+       sirf list fields project karo, PHIR sort — bhaari documents kabhi load
+       nahi hote aur sort memory me aaram se chala jata hai. */
+    const sortSpec = opts.sort || { createdAt: -1 };
+    if (opts.projection) {
+      const pipe = [{ $match: query }, { $project: opts.projection }, { $sort: sortSpec }];
+      if (Number(opts.skip)) pipe.push({ $skip: Number(opts.skip) });
+      if (Number(opts.limit)) pipe.push({ $limit: Number(opts.limit) });
+      return driver.collection(collection).aggregate(pipe, { allowDiskUse: true }).toArray();
+    }
+    let cur = driver.collection(collection).find(query, { projection: { _id: 0 } });
+    cur = cur.sort(sortSpec).allowDiskUse(true);
     if (Number(opts.skip)) cur = cur.skip(Number(opts.skip));
     if (Number(opts.limit)) cur = cur.limit(Number(opts.limit));
     return cur.toArray();
@@ -166,10 +177,15 @@ async function findPage(collection, filter = {}, opts = {}) {
       q = Object.keys(filter).length ? { $and: [filter, { $or: or }] } : { $or: or };
     }
     const col = driver.collection(collection);
+    /* Certificates ke andar PDF bytes (kai MB) hote hain. Pehle project karo,
+       PHIR sort/skip/limit — warna Mongo ka 32MB sort limit toot jata hai. */
+    const pipe = [{ $match: q }];
+    if (projection) pipe.push({ $project: projection });
+    else pipe.push({ $project: { _id: 0 } });
+    pipe.push({ $sort: { createdAt: -1 } }, { $skip: skip }, { $limit: limit });
     const [total, rows] = await Promise.all([
       col.countDocuments(q),
-      col.find(q, { projection: projection || { _id: 0 } })
-        .sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+      col.aggregate(pipe, { allowDiskUse: true }).toArray(),
     ]);
     return { rows, total, page, pages: Math.max(1, Math.ceil(total / limit)), limit };
   }
@@ -203,7 +219,7 @@ async function countsBy(collection, filter = {}, field = 'status') {
   const out = {};
   if (mode === 'mongodb') {
     const rows = await driver.collection(collection)
-      .aggregate([{ $match: filter }, { $group: { _id: '$' + field, n: { $sum: 1 } } }])
+      .aggregate([{ $match: filter }, { $group: { _id: '$' + field, n: { $sum: 1 } } }], { allowDiskUse: true })
       .toArray();
     let total = 0;
     for (const r of rows) { out[r._id == null ? 'unknown' : String(r._id)] = r.n; total += r.n; }
