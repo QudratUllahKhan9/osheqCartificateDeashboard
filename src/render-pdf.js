@@ -71,13 +71,17 @@ const TEMPLATES = {
     author: 'OSHEQ',
     /* Serif typography (Times metrics, embedded locally) — same family on every
        line so the certificate reads clean; baselines are the tuned layout bands. */
+    /* Typography copied from the reference OSHAS artwork (image 1):
+       serif throughout, 26pt name, 14pt course, 15.6pt provider, 11pt meta.
+       Only the colours stay as they already were for this design. */
     fields: [
-      { key: 'name',     baseline: 334.00, size: 30.00, font: 'serifBold',    color: '#15986A', maxW: 466, min: 13 },
-      { key: 'course',   baseline: 462.50, size: 15.20, font: 'serifBold',    color: '#111111', maxW: 480, min: 8 },
-      { key: 'provider', baseline: 529.28, size: 17.60, font: 'serifRegular', color: '#111111', maxW: 470, min: 9 },
-      { key: 'dated',    baseline: 575.34, size: 12.60, font: 'serifRegular', color: '#111111', maxW: 470, min: 7, prefix: 'DATED : ' },
-      { key: 'certno',   baseline: 611.66, size: 12.60, font: 'serifRegular', color: '#111111', maxW: 470, min: 7, prefix: 'CERTIFICATE NO : ' },
+      { key: 'name',     baseline: 334.00, size: 26.00, font: 'serifBold',    color: '#15986A', maxW: 470, min: 12 },
+      { key: 'course',   baseline: 462.50, size: 14.00, font: 'serifRegular', color: '#111111', maxW: 480, min: 8 },
+      { key: 'provider', baseline: 529.28, size: 15.60, font: 'serifRegular', color: '#111111', maxW: 460, min: 9 },
+      { key: 'dated',    baseline: 575.34, size: 11.00, font: 'serifRegular', color: '#111111', maxW: 460, min: 7, prefix: 'DATED : ' },
+      { key: 'certno',   baseline: 611.66, size: 11.00, font: 'serifRegular', color: '#111111', maxW: 460, min: 7, prefix: 'CERTIFICATE NO : ' },
     ],
+    rule: { x1: 0.150, x2: 0.850, top: 341.60, thickness: 0.9, color: '#93A29F' },
     /* QR sits exactly inside the green frame printed in the artwork. */
     qr: { left: 38.40, top: 697.30, size: 76.80, pad: 2.60,
           plate: { fill: '#FFFFFF' } },
@@ -87,14 +91,15 @@ const TEMPLATES = {
     label: 'OSHEQ / OSHAS · Standard design (all other courses)',
     bg: 'oshas-bg-uhd-v3.jpg',
     author: 'OSHEQ',
+    /* Same serif scale as the reference artwork — colours unchanged. */
     fields: [
-      { key: 'name',     baseline: 335.00, size: 30.00, font: 'serifBold',    color: '#15986A', maxW: 470, min: 14 },
-      { key: 'course',   baseline: 470.00, size: 15.20, font: 'serifBold',    color: '#15986A', maxW: 470, min: 9 },
-      { key: 'provider', baseline: 535.00, size: 17.60, font: 'serifBold',    color: '#000000', maxW: 450, min: 10 },
-      { key: 'dated',    baseline: 579.00, size: 12.60, font: 'serifRegular',  color: '#000000', maxW: 450, min: 8, prefix: 'DATED : ' },
-      { key: 'certno',   baseline: 615.50, size: 12.60, font: 'serifRegular',  color: '#000000', maxW: 450, min: 8, prefix: 'CERTIFICATE NO : ' },
+      { key: 'name',     baseline: 335.00, size: 26.00, font: 'serifBold',    color: '#15986A', maxW: 470, min: 12 },
+      { key: 'course',   baseline: 470.00, size: 14.00, font: 'serifRegular', color: '#15986A', maxW: 470, min: 8 },
+      { key: 'provider', baseline: 535.00, size: 15.60, font: 'serifRegular', color: '#000000', maxW: 450, min: 9 },
+      { key: 'dated',    baseline: 579.00, size: 11.00, font: 'serifRegular', color: '#000000', maxW: 450, min: 7, prefix: 'DATED : ' },
+      { key: 'certno',   baseline: 615.50, size: 11.00, font: 'serifRegular', color: '#000000', maxW: 450, min: 7, prefix: 'CERTIFICATE NO : ' },
     ],
-    rule: { x1: 0.080, x2: 0.920, top: 347.00, thickness: 0.9, color: '#8A9B99' },
+    rule: { x1: 0.150, x2: 0.850, top: 343.00, thickness: 0.9, color: '#93A29F' },
     /* Exact box of the QR that was printed in the artwork; the artwork copy is
        erased in the v3 background, so this is a clean, unclipped square. */
     qr: { left: 42.01, top: 703.65, size: 68.64, pad: 2.20,
