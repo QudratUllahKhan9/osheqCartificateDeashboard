@@ -12,7 +12,18 @@ const path = require('path');
 const DATA_DIR = process.env.DATA_DIR || (process.env.VERCEL ? '/tmp/osheq-data' : path.join(__dirname, '..', 'data'));
 const OUTBOX = path.join(DATA_DIR, 'mail-outbox.json');
 
+/* Real delivery needs all three values. Nothing is ever faked: if they are
+   missing the message is parked in the outbox and the API reports
+   delivered:false so the admin sees the truth. */
 const configured = () => Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
+
+/* Accepts: the address saved on the registration row, or "Name <addr>". */
+const cleanAddr = (v) => {
+  const s = String(v || '').trim();
+  const m = s.match(/<([^>]+)>/);
+  return (m ? m[1] : s).trim().toLowerCase();
+};
+const isEmail = (v) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanAddr(v));
 
 function outboxWrite(entry) {
   try {
@@ -101,9 +112,27 @@ function certificateReadyEmail({ name, course, certNo, downloadUrl, verifyUrl })
   return { subject, text, html };
 }
 
+
+/* ------------------------------------------------ application received */
+function pendingEmail({ name, course, email }) {
+  const subject = 'OSHEQ application received — pending review';
+  const text = `Hello ${name},\n\nWe received your application for "${course || 'your course'}".\nIt is now with our team for review. You will get another email with your\npassword as soon as it is approved.\n\n— OSHEQ Certification`;
+  const html = shell('Application received', `
+    <p style="font-size:14px;line-height:1.6">Hello <b>${name}</b>,</p>
+    <p style="font-size:14px;line-height:1.6">Your application for <b>${course || 'your course'}</b> has been received and is now <b>pending review</b>.</p>
+    <p style="font-size:14px;line-height:1.6">As soon as it is approved you will receive another email at <b>${email}</b> with your password and the sign-in link.</p>`);
+  return { subject, text, html };
+}
+
 /* ------------------------------------------------ transport */
 async function send({ to, subject, text, html }) {
-  const entry = { to, subject, text, html, at: new Date().toISOString() };
+  const addr = cleanAddr(to);
+  const entry = { to: addr, subject, text, html, at: new Date().toISOString() };
+  if (!isEmail(addr)) {
+    console.warn('[mail] skipped — not a real address:', JSON.stringify(to));
+    outboxWrite({ ...entry, delivered: false, reason: 'invalid recipient' });
+    return { delivered: false, error: 'invalid recipient', to: addr };
+  }
   if (!configured()) {
     entry.delivered = false;
     entry.reason = 'SMTP not configured — written to data/mail-outbox.json';
@@ -120,12 +149,16 @@ async function send({ to, subject, text, html }) {
   });
   const info = await transport.sendMail({
     from: process.env.MAIL_FROM || 'OSHEQ Certification <no-reply@osheq.us>',
-    to, subject, text, html,
+    to: addr,
+    replyTo: process.env.REPLY_TO || undefined,
+    subject, text, html,
   });
   entry.delivered = true;
   entry.messageId = info.messageId;
+  entry.accepted = info.accepted || [];
   outboxWrite(entry);
-  return { delivered: true, messageId: info.messageId };
+  console.log('[mail] sent to', addr, '| id', info.messageId, '| accepted', (info.accepted || []).join(','));
+  return { delivered: true, messageId: info.messageId, accepted: info.accepted, to: addr };
 }
 
 /** Fire-and-forget wrapper — mail failure must never break an approval. */
@@ -138,4 +171,4 @@ async function safeSend(args) {
   }
 }
 
-module.exports = { send, safeSend, configured, credentialsEmail, rejectedEmail, certificateReadyEmail };
+module.exports = { send, safeSend, configured, credentialsEmail, rejectedEmail, certificateReadyEmail, pendingEmail };

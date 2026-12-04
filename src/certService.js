@@ -51,7 +51,9 @@ async function qrBuffer(url, width = 420) {
 }
 
 async function qrFor(url) {
-  return QRCode.toDataURL(url, { errorCorrectionLevel: 'M', margin: 0, width: 1024, color: { dark: '#000000', light: '#00000000' } });
+  /* margin 0 = the white plate behind it IS the quiet zone, so the modules
+     fill the printed frame edge to edge. 'H' survives print/scan noise. */
+  return QRCode.toDataURL(url, { errorCorrectionLevel: 'H', margin: 0, width: 2048, color: { dark: '#000000', light: '#ffffff' } });
 }
 
 /* Verify page — same artwork, same positions as the PDF, so it looks identical. */

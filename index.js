@@ -217,6 +217,10 @@ const randomPassword = () =>
   'Osh' + crypto.randomBytes(3).toString('hex').toUpperCase() + crypto.randomBytes(2).toString('hex') + '!';
 
 /** Public shape of a registration — never leaks the hash. */
+/* One place that decides where a notification goes: always the address the
+   person typed at registration. No fallbacks, no admin address. */
+const mailTo = (row) => String((row && row.email) || '').trim().toLowerCase();
+
 const publicRegistration = (r) => ({
   id: r.id,
   name: r.name,
@@ -534,7 +538,13 @@ app.post('/api/academy/students', studentOnly, async (req, res) => {
       courseGroup: courseCatalog.groupKeyFor(course),
       createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
     });
-    res.json({ ok: true, registration: publicRegistration(row) });
+          mailer.safeSend({ to: mailTo(row), ...mailer.pendingEmail({ name: row.name, course: row.course, email: mailTo(row) }) })
+        .then((m) => console.log('[pending-mail]', mailTo(row), m.delivered ? 'sent' : (m.error || 'outbox')))
+        .catch(() => {});
+      mailer.safeSend({ to: mailTo(row), ...mailer.pendingEmail({ name: row.name, course: row.course, email: mailTo(row) }) })
+        .then((m) => console.log('[pending-mail]', mailTo(row), m.delivered ? 'sent' : (m.error || 'outbox')))
+        .catch(() => {});
+res.json({ ok: true, registration: publicRegistration(row) });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message || 'Could not add the student.' });
   }
@@ -582,7 +592,7 @@ app.post('/api/registrations', adminOnly, async (req, res) => {
         name: upd.name, course: upd.course, email: upd.email, password: pw, loginUrl,
         academy: type === 'academy' ? '' : String(upd.academy || ''),
       });
-      const mail = await mailer.safeSend({ to: upd.email, ...msg });
+      const mail = await mailer.safeSend({ to: mailTo(upd), ...msg });
       return res.json({
         ok: true, registration: publicRegistration(upd),
         credentials: { email: upd.email, password: pw, loginUrl, sent: !!mail.delivered, mail },
@@ -739,7 +749,7 @@ app.post('/api/registrations/:id/approve', adminOnly, async (req, res) => {
     const msg = mailer.credentialsEmail({
       name: updated.name, course: updated.course, email: updated.email, password, loginUrl,
     });
-    const mail = await mailer.safeSend({ to: updated.email, ...msg });
+    const mail = await mailer.safeSend({ to: mailTo(updated), ...msg });
 
     console.log('[approve]', updated.email, '| mail:', mail.delivered ? 'sent' : 'outbox');
     res.json({
@@ -762,7 +772,7 @@ app.post('/api/registrations/:id/reject', adminOnly, async (req, res) => {
   if (!row) return res.status(404).json({ ok: false, error: 'Registration not found.' });
 
   const mail = await mailer.safeSend({
-    to: row.email, ...mailer.rejectedEmail({ name: row.name, email: row.email, reason }),
+    to: mailTo(row), ...mailer.rejectedEmail({ name: row.name, email: row.email, reason }),
   });
   res.json({ ok: true, registration: publicRegistration(row), mail });
 });

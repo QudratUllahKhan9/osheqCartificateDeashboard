@@ -244,7 +244,8 @@ async function buildPdf(data) {
 
 /* ------------------------------------------------------------------ PNG ---- */
 
-const PNG_SCALE = Number(process.env.CERT_PNG_SCALE || 4.17);  /* A4 -> 2480x3508 = full HD+ */
+/* A4 at 300 dpi = 2480 x 3508 px — print-sharp, never upscaled. */
+const PNG_SCALE = Number(process.env.CERT_PNG_SCALE || 4.1667);
 let pngReady = null;
 
 function pngFonts() {
@@ -330,7 +331,13 @@ async function buildPng(data) {
       ctx.strokeStyle = q.plate.border; ctx.lineWidth = Math.max(1, (q.plate.width || 0.6) * S);
       ctx.strokeRect(q.left * S, q.top * S, q.size * S, q.size * S);
     }
-    ctx.drawImage(qrf, (q.left + q.pad) * S, (q.top + q.pad) * S, (q.size - q.pad * 2) * S, (q.size - q.pad * 2) * S);
+    /* contain-fit inside the box so nothing is ever clipped, then a 1-module
+       quiet zone of pure white all round — the scan target the artwork framed. */
+    const inner = q.size - q.pad * 2 + 0;
+    const qz = Math.max(1.6, inner * 0.035);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect((q.left + q.pad) * S, (q.top + q.pad) * S, inner * S, inner * S);
+    ctx.drawImage(qrf, (q.left + q.pad + qz) * S, (q.top + q.pad + qz) * S, (inner - qz * 2) * S, (inner - qz * 2) * S);
   }
 
   const { PassThrough } = require('stream');
