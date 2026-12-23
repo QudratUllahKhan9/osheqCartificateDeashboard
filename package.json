@@ -3,7 +3,7 @@
   "version": "5.0.0",
   "private": true,
   "main": "index.js",
-  "description": "OSHEQ unified API \u2014 ATP registration, admin approval, student login, certificate requests and PDF issuing.",
+  "description": "OSHEQ unified API — ATP registration, admin approval, student login, certificate requests and PDF issuing.",
   "scripts": {
     "start": "node index.js",
     "dev": "node index.js",
@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@pdf-lib/fontkit": "1.1.1",
+    "@resvg/resvg-js": "^2.6.2",
     "bcryptjs": "2.4.3",
     "cloudinary": "2.11.0",
     "cors": "2.8.5",

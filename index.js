@@ -235,6 +235,7 @@ const publicRegistration = (r) => ({
   phone: r.phone || '',
   source: r.source || '',
   status: r.status || 'pending',
+  blocked: Boolean(r.blocked),
   createdAt: r.createdAt,
   approvedAt: r.approvedAt || null,
   rejectedAt: r.rejectedAt || null,
@@ -726,12 +727,54 @@ app.delete('/api/registrations/:id', adminOnly, async (req, res) => {
   res.json({ ok: true });
 });
 
+/* ------------------------------------------------- block / unblock */
+app.post('/api/registrations/:id/block', adminOnly, async (req, res) => {
+  try {
+    const blocked = !(req.body && req.body.blocked === false);
+    const row = await store.update('registrations', { id: req.params.id }, { blocked });
+    if (!row) return res.status(404).json({ ok: false, error: 'Account not found.' });
+    res.json({ ok: true, registration: publicRegistration(row) });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message || 'Could not update the account.' });
+  }
+});
+
+/* certificate block / unblock: block par verify aur download band */
+app.post('/api/certificates/:id/block', adminOnly, async (req, res) => {
+  try {
+    const blocked = !(req.body && req.body.blocked === false);
+    const row = await store.update('certificates', { id: req.params.id }, { blocked });
+    if (!row) return res.status(404).json({ ok: false, error: 'Certificate not found.' });
+    if (blocked && row.certNo) await cloud.destroyTestAssets(row.pdfLocalId || row.certNo).catch(() => {});
+    res.json({ ok: true, certificate: publicCertificate(row) });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message || 'Could not update the certificate.' });
+  }
+});
+
+/* certificate delete: record + cloud copy + cached files (QR verify bhi band) */
+app.delete('/api/certificates/:id', adminOnly, async (req, res) => {
+  try {
+    const row = await store.findOne('certificates', { id: req.params.id });
+    if (!row) return res.status(404).json({ ok: false, error: 'Certificate not found.' });
+    await store.remove('certificates', { id: row.id });
+    if (row.certNo) {
+      for (const f of [path.join(cert.PDF_DIR, `${row.certNo}.pdf`), path.join(cert.PNG_DIR, `${row.certNo}.png`)]) {
+        fs.rmSync(f, { force: true });
+      }
+      await cloud.destroyTestAssets(row.pdfLocalId || row.certNo).catch(() => {});
+    }
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message || 'Could not delete the certificate.' });
+  }
+});
+
 /* ------------------------------------------------- approve / reject */
 app.post('/api/registrations/:id/approve', adminOnly, async (req, res) => {
   try {
     const row = await store.findOne('registrations', { id: req.params.id });
     if (!row) return res.status(404).json({ ok: false, error: 'Registration not found.' });
-    if (row.status === 'approved') return res.status(409).json({ ok: false, error: 'This registration is already approved.' });
 
     const password = clean(req.body && req.body.password) || randomPassword();
     if (password.length < 8) return res.status(400).json({ ok: false, error: 'Password kam az kam 8 characters ka ho.' });
@@ -819,6 +862,8 @@ app.post('/api/login', async (req, res) => {
     const ok = await bcrypt.compare(password, row.passwordHash);
     if (!ok) return res.status(200).json({ ok: false, code: 'BAD_PASSWORD',
       error: 'Wrong email or password. Use the password from your approval email.' });
+    if (row.blocked) return res.status(200).json({ ok: false, code: 'BLOCKED', status: 'blocked',
+      error: 'This account has been blocked. Please contact OSHEQ.' });
 
     const token = sign({
       role: 'student', sub: row.id, email: row.email, name: row.name, course: row.course,
@@ -887,7 +932,8 @@ app.post('/api/me/change-password', studentOnly, async (req, res) => {
 /* =====================================================================
    5. CERTIFICATES
    ===================================================================== */
-function publicCertificate(c) {
+function publicCertificate(row) {
+  const c = row.blocked ? { ...row, status: 'blocked' } : row;
   return {
     id: c.id,
     certNo: c.certNo || '',
@@ -1133,19 +1179,6 @@ async function cloudinaryPdfBuffer(row) {
 /** Send a certificate PDF whatever the storage is. Always application/pdf. */
 async function serveCertificatePdf(res, row) {
   const certNo = String(row.certNo || '').trim();
-  const localFile = path.join(cert.PDF_DIR, `${certNo}.pdf`);
-
-  if (fs.existsSync(localFile)) return sendPdfFile(res, localFile, certNo);
-
-  const buf = await cloudinaryPdfBuffer(row);
-  if (buf) {
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="OSHEQ-${certNo}.pdf"`);
-    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
-    res.setHeader('Cache-Control', 'private, max-age=60');
-    return res.end(buf);
-  }
-
   const { pdfFile } = await ensureCertFiles(row);
   return sendPdfFile(res, pdfFile, certNo);
 }
@@ -1192,7 +1225,7 @@ async function issueCertificateFor(req, row, body) {
 
   const made = await cert.build({
     name, course, template, provider: providerLine,
-    providerSerif: isAcademy, dateText, certNo, qrDataUrl,
+    providerSerif: isAcademy, dateText, certNo, qrDataUrl, verifyUrl,
   });
 
   let storage = 'local', pdfUrl = null, previewImageUrl = null, uploadError = null;
@@ -1357,7 +1390,7 @@ app.post('/api/certificates/:id/approve', adminOnly, async (req, res) => {
       name, course, template,
       provider: providerLine,
       providerSerif: isAcademy,
-      dateText, certNo, qrDataUrl,
+      dateText, certNo, qrDataUrl, verifyUrl,
     });
 
     let storage = 'local', pdfUrl = null, previewImageUrl = null, uploadError = null;
@@ -1420,6 +1453,7 @@ app.get('/api/certificates/:id/download', selfOrAdmin, async (req, res) => {
   if (req.student && req.student.role === 'student' && row.registrationId !== req.student.sub) {
     return res.status(403).json({ ok: false, error: 'This certificate does not belong to you.' });
   }
+  if (row.blocked && req.student) return res.status(403).json({ ok: false, error: 'This certificate has been blocked.' });
   try {
     return await serveCertificatePdf(res, row);
   } catch (e) {
@@ -1431,7 +1465,8 @@ app.get('/api/certificates/:id/download', selfOrAdmin, async (req, res) => {
 app.get('/api/certificates/:id/preview', selfOrAdmin, async (req, res) => {
   const row = await store.findOne('certificates', { id: req.params.id });
   if (!row) return res.status(404).json({ ok: false, error: 'Certificate not found.' });
-  if (row.storage === 'cloudinary' && row.previewImageUrl) return res.redirect(302, row.previewImageUrl);
+  if (req.student && row.registrationId !== req.student.sub) return res.status(403).json({ ok: false, error: 'This certificate does not belong to you.' });
+  if (req.student && row.blocked) return res.status(403).json({ ok: false, error: 'This certificate has been blocked.' });
   try {
     const { pngFile } = await ensureCertFiles(row);
     return res.type('image/png').sendFile(pngFile);
@@ -1450,7 +1485,7 @@ app.get('/api/pdf/:certNo', async (req, res) => {
   try {
     const certNo = String(req.params.certNo || '').replace(/\.pdf$/i, '').trim();
     const row = await store.findOne('certificates', { certNo });
-    if (!row || row.status !== 'issued') {
+    if (!row || row.status !== 'issued' || row.blocked) {
       return res.status(404).json({ ok: false, error: 'This certificate is not available.' });
     }
     return await serveCertificatePdf(res, row);
@@ -1464,10 +1499,9 @@ app.get('/api/preview/:certNo', async (req, res) => {
   try {
     const certNo = String(req.params.certNo || '').replace(/\.png$/i, '').trim();
     const row = await store.findOne('certificates', { certNo });
-    if (!row || row.status !== 'issued') {
+    if (!row || row.status !== 'issued' || row.blocked) {
       return res.status(404).json({ ok: false, error: 'This certificate is not available.' });
     }
-    if (row.storage === 'cloudinary' && row.previewImageUrl) return res.redirect(302, row.previewImageUrl);
     const { pngFile } = await ensureCertFiles(row);
     return res.type('image/png').sendFile(pngFile);
   } catch (e) {
@@ -1489,7 +1523,7 @@ app.get('/api/verify', async (req, res) => {
   if (!certNo) return res.status(400).json({ ok: false, valid: false, error: 'Certificate number is required.' });
 
   const row = await store.findOne('certificates', { certNo });
-  if (!row || row.status !== 'issued') {
+  if (!row || row.status !== 'issued' || row.blocked) {
     return res.status(404).json({ ok: false, valid: false, error: 'Is number ka koi certificate not found.' });
   }
 
@@ -1520,13 +1554,13 @@ app.get('/api/verify', async (req, res) => {
 /* QR link: https://<BASE_DOMAIN>/verify/<certNo> — same page as /v/:certNo. */
 app.get('/verify/:certNo', async (req, res) => {
   const row = await store.findOne('certificates', { certNo: req.params.certNo });
-  if (!row || row.status !== 'issued') return res.status(404).send(cert.notFoundHtml(req.params.certNo));
+  if (!row || row.status !== 'issued' || row.blocked) return res.status(404).send(cert.notFoundHtml(req.params.certNo));
   res.send(cert.verifyHtml(row, { backendBase: backendBase(req) }));
 });
 
 app.get('/v/:certNo', async (req, res) => {
   const row = await store.findOne('certificates', { certNo: req.params.certNo });
-  if (!row || row.status !== 'issued') return res.status(404).send(cert.notFoundHtml(req.params.certNo));
+  if (!row || row.status !== 'issued' || row.blocked) return res.status(404).send(cert.notFoundHtml(req.params.certNo));
   res.send(cert.verifyHtml(row, { backendBase: backendBase(req) }));
 });
 

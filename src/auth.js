@@ -3,6 +3,7 @@
  * Roles: 'admin' (dashboard), 'student' (ATP registrant after approval).
  */
 const jwt = require('jsonwebtoken');
+const store = require('./store');
 const SECRET = process.env.JWT_SECRET || 'osheq-dev-secret-change-me';
 
 const sign = (payload) => jwt.sign(payload, SECRET, { expiresIn: '7d' });
@@ -32,7 +33,20 @@ function studentOnly(req, res, next) {
     return res.status(401).json({ ok: false, error: 'Student sign-in required.' });
   }
   req.student = payload;
-  next();
+  return ifActive(req, res, next);
+}
+
+/* token 7 din chalta hai, is liye block/delete har request par check hota hai */
+async function ifActive(req, res, next) {
+  try {
+    const row = await store.findOne('registrations', { id: req.student.sub });
+    if (!row || row.blocked) {
+      return res.status(401).json({ ok: false, code: 'BLOCKED', error: 'This account is blocked or no longer exists.' });
+    }
+    return next();
+  } catch (e) {
+    return res.status(500).json({ ok: false, error: 'Could not check the account.' });
+  }
 }
 
 /** Either admin or the student who owns the record. */
@@ -41,7 +55,7 @@ function selfOrAdmin(req, res, next) {
   const key = req.get('x-admin-key') || req.query.key || '';
   if (key && key === (process.env.ADMIN_KEY || 'osheq-admin-2026')) return next();
   if (payload && payload.role === 'admin') return next();
-  if (payload && payload.role === 'student') { req.student = payload; return next(); }
+  if (payload && payload.role === 'student') { req.student = payload; return ifActive(req, res, next); }
   return res.status(401).json({ ok: false, error: 'Sign-in required.' });
 }
 

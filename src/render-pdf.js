@@ -1,374 +1,217 @@
 /**
- * render-pdf.js — do certificate templates, dono pixel-matched.
+ * render-pdf.js — certificate renderer (poora VECTOR, koi background photo nahi).
  *
- *   PDF -> pdf-lib + @pdf-lib/fontkit
- *   PNG -> pureimage (pure-JS canvas, same geometry)
+ * Ek hi "display list" se PDF (pdf-lib) aur PNG (resvg) dono bante hain, is liye
+ * dono bilkul same dikhte hain aur PDF kitna bhi zoom karein blur nahi hota.
  *
- * TEMPLATE "osheq"  (First Aid courses)
- *   background : assets/cert-bg.jpg   (OSHEQ leaf artwork, watermark halka kiya gaya)
- *   name      332.70  EB Garamond Bold 28.69  #15986A
- *   course    462.50  Montserrat SemiB 14.00
- *   provider  529.28  Montserrat SemiB 16.23
- *   dated     575.34  Montserrat Medium 11.44
- *   certno    611.66  Montserrat Medium 11.44
- *   QR        35.94 / 695.88  size 80.59
- *
- * TEMPLATE "oshas"  (baqi saare courses — uploaded image design, teal)
- *   background : assets/oshas-bg.jpg  (uploaded image, dynamic lines erased)
- *   Fonts/sizes 1.pdf se liye gaye serif faces hain (Liberation Serif = Times metrics):
- *   name      335.0  Serif Bold     28.0   #AC1C1F
- *   course    472.0  Serif Regular  15.0   #AC1C1F
- *   provider  537.0  Serif Regular  17.5   #111111
- *   dated     583.0  Serif Regular  13.0   #111111
- *   certno    621.0  Serif Regular  13.0   #111111
- *   QR        51.4 / 712.9  size 61.0
- *
- * Name kabhi change nahi hota: sirf trim + extra spaces collapse (verbatim).
+ * Coordinates reference artwork ke pixels (1034 x 1462) me hain.
+ * Font sizes (pt) reference certificate "1.png" se naape gaye hain.
+ *   template "osheq" -> green design   |   template "oshas" -> teal design
  */
 const fs = require('fs');
 const path = require('path');
 const { PDFDocument, rgb } = require('pdf-lib');
 const fontkit = require('@pdf-lib/fontkit');
-const PImage = require('pureimage');
+const QRCode = require('qrcode');
+const { Resvg } = require('@resvg/resvg-js');
 
 const ASSETS = path.join(__dirname, '..', 'assets');
-const FONT_DIR = path.join(ASSETS, 'fonts');
+const VEC = JSON.parse(fs.readFileSync(path.join(ASSETS, 'cert-vectors.json'), 'utf8'));
 
 const PAGE_W = 595.276;
 const PAGE_H = 841.89;
-
-/* With {subset:true} the fontkit subset map of these TTFs breaks Latin glyph
-   spacing ("Qudrat Ullah Khan" -> "drat U a a"), so full embedding is default. */
-const SUBSET = process.env.CERT_FONT_SUBSET === 'true';
+const REF_W = 1034;
+const K = PAGE_W / REF_W;                 // reference px -> pt
+const PNG_W = Math.round(REF_W * Number(process.env.CERT_PNG_SCALE || 2.4));
 
 const FONT_FILES = {
-  montRegular:  'Montserrat-Regular.ttf',
-  montMedium:   'Montserrat-Medium.ttf',
-  montSemiBold: 'Montserrat-SemiBold.ttf',
-  montBold:     'Montserrat-Bold.ttf',
-  garamondBold: 'EBGaramond-Bold.ttf',
-  garamondSemi: 'EBGaramond-SemiBold.ttf',
-  serifRegular: 'Serif-Regular.ttf',
-  serifBold:    'Serif-Bold.ttf',
-  serifItalic:  'Serif-Italic.ttf',
-  arabic:       'NotoNaskhArabic-Regular.ttf',
-  arabicBold:   'NotoNaskhArabic-Bold.ttf',
+  serif: 'Serif-Regular.ttf', serifBold: 'Serif-Bold.ttf',
+  mont: 'Montserrat-Regular.ttf', montMedium: 'Montserrat-Medium.ttf',
+  montSemi: 'Montserrat-SemiBold.ttf', montBold: 'Montserrat-Bold.ttf',
+  sans: 'Sans-Regular.ttf',
+  arabic: 'NotoNaskhArabic-Regular.ttf', arabicBold: 'NotoNaskhArabic-Bold.ttf',
 };
+const bytes = {}, parsed = {};
+const fontBytes = (k) => bytes[k] || (bytes[k] = fs.readFileSync(path.join(ASSETS, 'fonts', FONT_FILES[k])));
+const fk = (k) => parsed[k] || (parsed[k] = fontkit.create(fontBytes(k)));
+const widthPt = (k, text, size) => fk(k).layout(text).advanceWidth * size / fk(k).unitsPerEm;
 
-/* Urdu / Arabic names -> Naskh font, text bilkul waisa hi jaisa type hua. */
 const ARABIC_RE = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/;
-const isArabic = (t) => ARABIC_RE.test(t || '');
-const fontFor = (f, text) => {
-  if (!isArabic(text)) return f.font;
-  return f.font === 'serifBold' || f.font === 'garamondBold' || f.font === 'montBold' ? 'arabicBold' : 'arabic';
-};
+const literal = (v) => (v == null ? '' : String(v)).replace(/\s+/g, ' ').trim();
 
 const TEMPLATES = {
   osheq: {
-    key: 'osheq',
-    label: 'OSHEQ · First Aid design',
-    bg: 'cert-bg-uhd-v3.jpg',
-    author: 'OSHEQ',
-    /* Serif typography (Times metrics, embedded locally) — same family on every
-       line so the certificate reads clean; baselines are the tuned layout bands. */
-    /* Typography copied from the reference OSHAS artwork (image 1):
-       serif throughout, 26pt name, 14pt course, 15.6pt provider, 11pt meta.
-       Only the colours stay as they already were for this design. */
-    fields: [
-      { key: 'name',     baseline: 334.00, size: 26.00, font: 'serifBold',    color: '#15986A', maxW: 470, min: 12 },
-      { key: 'course',   baseline: 462.50, size: 14.00, font: 'serifRegular', color: '#111111', maxW: 480, min: 8 },
-      { key: 'provider', baseline: 529.28, size: 15.60, font: 'serifRegular', color: '#111111', maxW: 460, min: 9 },
-      { key: 'dated',    baseline: 575.34, size: 11.00, font: 'serifRegular', color: '#111111', maxW: 460, min: 7, prefix: 'DATED : ' },
-      { key: 'certno',   baseline: 611.66, size: 11.00, font: 'serifRegular', color: '#111111', maxW: 460, min: 7, prefix: 'CERTIFICATE NO : ' },
-    ],
-    rule: { x1: 0.150, x2: 0.850, top: 341.60, thickness: 0.9, color: '#93A29F' },
-    /* QR sits exactly inside the green frame printed in the artwork. */
-    qr: { left: 38.40, top: 697.30, size: 76.80, pad: 2.60,
-          plate: { fill: '#FFFFFF' } },
+    key: 'osheq', label: 'OSHEQ · Green design', 
+    dark: '#199768', light: '#74C06C', logo: '#16395C', leafD: '#1C9566', leafL: '#6DBB5E',
+    title: '#10476C', name: '#15986A', course: '#111111', meta: '#111111', frame: '#76C073', mark: '#2E9A72', markAlpha: 0.055,
   },
   oshas: {
-    key: 'oshas',
-    label: 'OSHEQ / OSHAS · Standard design (all other courses)',
-    bg: 'oshas-bg-uhd-v3.jpg',
-    author: 'OSHEQ',
-    /* Same serif scale as the reference artwork — colours unchanged. */
-    fields: [
-      { key: 'name',     baseline: 335.00, size: 26.00, font: 'serifBold',    color: '#15986A', maxW: 470, min: 12 },
-      { key: 'course',   baseline: 470.00, size: 14.00, font: 'serifRegular', color: '#15986A', maxW: 470, min: 8 },
-      { key: 'provider', baseline: 535.00, size: 15.60, font: 'serifRegular', color: '#000000', maxW: 450, min: 9 },
-      { key: 'dated',    baseline: 579.00, size: 11.00, font: 'serifRegular', color: '#000000', maxW: 450, min: 7, prefix: 'DATED : ' },
-      { key: 'certno',   baseline: 615.50, size: 11.00, font: 'serifRegular', color: '#000000', maxW: 450, min: 7, prefix: 'CERTIFICATE NO : ' },
-    ],
-    rule: { x1: 0.150, x2: 0.850, top: 343.00, thickness: 0.9, color: '#93A29F' },
-    /* Exact box of the QR that was printed in the artwork; the artwork copy is
-       erased in the v3 background, so this is a clean, unclipped square. */
-    qr: { left: 42.01, top: 703.65, size: 68.64, pad: 2.20,
-          plate: { fill: '#FFFFFF' } },
+    key: 'oshas', label: 'OSHEQ · Teal design', 
+    dark: '#164652', light: '#23696C', logo: '#163F4E', leafD: '#1B565C', leafL: '#2F7A72',
+    title: '#17505A', name: '#1C5A5E', course: '#1C5A5E', meta: '#1C5A5E', frame: '#22696C', mark: '#2A6B66', markAlpha: 0.1,
   },
 };
+const templateOf = (n) => TEMPLATES[n] || TEMPLATES.osheq;
 
-const templateOf = (name) => TEMPLATES[name] || TEMPLATES.osheq;
-const FIELDS = TEMPLATES.osheq.fields;   // backward compatibility
+/* watermark: reference artwork ke teen patte (same shape, smooth curves) */
+const MARK = [
+  'M628 398C540 446 420 512 300 586C180 660 82 810 82 955C82 1055 112 1140 144 1208H188C184 1120 188 1040 226 950C262 866 320 800 400 740C460 692 520 648 578 606Z',
+  'M814 568C720 636 600 716 500 776C400 840 330 930 300 1030C284 1085 280 1145 282 1212C305 1130 345 1050 410 985C490 905 590 870 670 815C710 788 750 756 772 728L813 700C814 660 814 615 814 568Z',
+  'M812 718L780 746C735 810 650 860 560 915C470 972 400 1040 360 1110C320 1180 300 1240 290 1290L272 1352C280 1365 292 1368 300 1362C330 1320 400 1280 470 1240C580 1175 680 1090 740 995C790 915 808 830 812 718Z',
+];
 
-const hex = (h) => rgb(
-  parseInt(h.slice(1, 3), 16) / 255,
-  parseInt(h.slice(3, 5), 16) / 255,
-  parseInt(h.slice(5, 7), 16) / 255,
-);
+function layout(data) {
+  const t = templateOf(data.template);
+  const ops = [];
+  const shape = (d, fill, opacity = 1) => d && ops.push({ d, fill, opacity });
+  const rect = (x, y, w, h, fill) => shape(`M${x} ${y}H${x + w}V${y + h}H${x}Z`, fill);
+  /* size = pt, x/y = reference px */
+  const text = (value, { font, size, color, y, x = 517, align = 'center', maxW = 850, min = 7 }) => {
+    const s = literal(value);
+    if (!s) return 0;
+    let f = font;
+    if (ARABIC_RE.test(s)) f = /Bold|Semi/.test(font) ? 'arabicBold' : 'arabic';
+    let pt = size;
+    let w = widthPt(f, s, pt);
+    if (w > maxW * K) { pt = Math.max(min, pt * (maxW * K) / w); w = widthPt(f, s, pt); }
+    const left = x * K - (align === 'center' ? w / 2 : align === 'right' ? w : 0);
+    ops.push({ text: s, font: f, size: pt, color, left, base: y * K });
+    return w / K;
+  };
 
-/* Verbatim: student ke apne characters. Sirf trim + space collapse. */
-const literal = (v) => (v == null ? '' : String(v)).replace(/\s+/g, ' ').trim();
+  rect(0, 0, 1034, 1462, '#FFFFFF');
+  MARK.forEach((d) => shape(d, t.mark, t.markAlpha));
 
-const values = (d) => ({
-  name: literal(d.name),
-  course: literal(d.course),
-  provider: literal(d.provider) || 'Safety Solution Pvt Ltd.',
-  dated: literal(d.dateText) || '00-Apr-0000',
-  certno: literal(d.certNo),
-});
+  /* corner artwork: smooth Bezier curves */
+  shape('M764 0H1034V254C968 150 876 68 764 0Z', t.dark);
+  shape('M648 0H764C846 46 908 98 948 157C884 118 826 108 765 83C718 62 678 34 648 0Z', t.light);
+  shape('M765 83C884 122 972 182 1034 262V355C964 236 880 148 765 83Z', t.light);
+  rect(290, 1420, 744, 42, t.dark);
+  shape('M0 1170C62 1256 142 1318 250 1384C292 1409 318 1420 352 1420V1462H0Z', t.dark);
+  shape('M0 1062C38 1132 92 1196 170 1254L96 1270C62 1242 28 1207 0 1170Z', t.light);
+  shape('M190 1302C276 1326 338 1360 378 1400C408 1430 428 1448 446 1462H386C344 1418 276 1382 190 1350Z', t.light);
 
-function fieldText(f, v) {
-  const raw = v[f.key] || '';
-  if (!raw) return '';
-  return (f.prefix ? f.prefix : '') + raw;
-}
+  /* logo */
+  shape(VEC.logoNavy, t.logo);
+  shape(VEC.leafDark, t.leafD);
+  shape(VEC.leafLight, t.leafL);
+  rect(203, 108, 2.4, 89, t.logo);
+  ['Occupational Safety', 'Health Environment', '& Quality'].forEach((line, i) =>
+    text(line, { font: 'mont', size: 7.6, color: '#111111', x: 216, y: 139.5 + i * 17.3, align: 'left' }));
+  const osh = widthPt('montBold', 'OSH', 15.5) / K, eq = widthPt('montBold', 'EQ', 15.5) / K;
+  const lx = 144.5 - (osh + eq) / 2;
+  text('OSH', { font: 'montBold', size: 15.5, color: t.logo, x: lx, y: 228, align: 'left' });
+  text('EQ', { font: 'montBold', size: 15.5, color: t.leafD, x: lx + osh, y: 228, align: 'left' });
 
-function fit(size, width, maxW, min) {
-  if (!width || width <= maxW) return size;
-  return Math.max(min, size * (maxW / width));
-}
+  /* body */
+  text('CERTIFICATE OF COMPLETION', { font: 'serifBold', size: 15.65, color: t.title, y: 380 });
+  text('THIS CERTIFICATE IS PROUDLY PRESENTED TO', { font: 'mont', size: 13, color: '#111111', y: 461 });
+  text(data.name, { font: 'serifBold', size: 27.75, color: t.name, y: 578, maxW: 840, min: 12 });
+  rect(81, 593, 872, 1.6, '#333333');
+  [
+    'The participant has met all the learning objectives and has demonstrated dedication,',
+    'responsibility, and competence throughout the training program. This certification',
+    "reflects the participant's commitment to maintaining safety standards and responding",
+    'effectively in relevant situations.',
+  ].forEach((line, i) => text(line, { font: 'montMedium', size: 11, color: '#111111', y: 644 + i * 30 }));
+  text(data.course, { font: 'serif', size: 15.05, color: t.course, y: 803, maxW: 820, min: 9 });
+  text('IN ASSOCIATION WITH OSHEQ-APPROVED TRAINING PROVIDER', { font: 'mont', size: 13, color: '#111111', y: 865 });
+  text(literal(data.provider) || 'Safety Solution Pvt Ltd.', { font: 'serif', size: 17.5, color: '#111111', y: 920, maxW: 800, min: 9 });
+  text(`DATED : ${literal(data.dateText) || '00-Apr-0000'}`, { font: 'serif', size: 13.1, color: t.meta, y: 999 });
+  if (literal(data.certNo)) text(`CERTIFICATE NO : ${literal(data.certNo)}`, { font: 'serif', size: 13.1, color: t.meta, y: 1062 });
 
-/* ------------------------------------------------------------------ PDF ---- */
+  /* signature */
+  shape(VEC.sign, '#2B2B2B');
+  rect(379, 1183, 276, 1.8, '#111111');
+  text('EDWARD COLLINS WRIGHT', { font: 'montSemi', size: 10.2, color: '#111111', y: 1212 });
+  text('DIRECTOR TRAINING', { font: 'sans', size: 7.2, color: '#111111', y: 1235 });
 
-const fontBuf = {};
-function buf(file) {
-  if (!fontBuf[file]) fontBuf[file] = fs.readFileSync(path.join(FONT_DIR, file));
-  return fontBuf[file];
-}
+  /* footer */
+  ['Certificate can be', 'validated by scanning the', 'barcode or by visiting', 'www.osheq.us'].forEach((line, i) =>
+    text(line, { font: 'sans', size: 6.9, color: '#FFFFFF', x: 132, y: 1378 + i * 15.6 }));
+  text('This certificate remains the property of OSHEQ and must be returned upon request.',
+    { font: 'mont', size: 7.6, color: '#FFFFFF', x: 955, y: 1445, align: 'right', maxW: 525, min: 5 });
 
-/* Fonts per-document embed hotay hain: pdf-lib subset tags document se bandhe
-   hote hain, warna ToUnicode mapping kharab ho jati hai. */
-async function pdfFonts(doc) {
-  doc.registerFontkit(fontkit);
-  const out = {};
-  for (const [key, file] of Object.entries(FONT_FILES)) {
-    out[key] = await doc.embedFont(buf(file), { subset: SUBSET });
+  /* QR: vector squares, poore khane me, 1-module safed kinara */
+  rect(59, 1205, 146, 146, t.frame);
+  rect(60.5, 1206.5, 143, 143, '#FFFFFF');
+  if (data.verifyUrl) {
+    const { modules } = QRCode.create(String(data.verifyUrl), { errorCorrectionLevel: 'M' });
+    const n = modules.size, cell = 142 / (n + 2);
+    let d = '';
+    for (let r = 0; r < n; r++) {
+      for (let c = 0; c < n; c++) {
+        if (!modules.get(r, c)) continue;
+        let e = c;
+        while (e + 1 < n && modules.get(r, e + 1)) e++;
+        const x = 61 + (c + 1) * cell, y = 1207 + (r + 1) * cell, w = (e - c + 1) * cell;
+        d += `M${x.toFixed(2)} ${y.toFixed(2)}h${w.toFixed(2)}v${cell.toFixed(2)}h${(-w).toFixed(2)}Z`;
+        c = e;
+      }
+    }
+    shape(d, '#000000');
   }
-  return out;
+  return { t, ops };
 }
+
+const hex = (h) => rgb(...[1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255));
 
 async function buildPdf(data) {
-  const tpl = templateOf(data.template);
+  const { ops } = layout(data);
   const doc = await PDFDocument.create();
-  doc.setTitle(`${tpl.author} Certificate ${data.certNo || ''}`.trim());
-  doc.setAuthor(`${tpl.author} · ${data.provider || 'Safety Solution Pvt Ltd.'}`);
+  doc.registerFontkit(fontkit);
+  doc.setTitle(`OSHEQ Certificate ${data.certNo || ''}`.trim());
+  doc.setAuthor(`OSHEQ · ${data.provider || 'Safety Solution Pvt Ltd.'}`);
   doc.setSubject(data.course || 'Certificate of Completion');
   doc.setCreator('OSHEQ Certificate Service');
-  doc.setProducer('OSHEQ');
 
   const page = doc.addPage([PAGE_W, PAGE_H]);
-  const fonts = await pdfFonts(doc);
-
-  // 1. template artwork — exactly the approved design
-  const bg = await doc.embedJpg(fs.readFileSync(path.join(ASSETS, tpl.bg)));
-  page.drawImage(bg, { x: 0, y: 0, width: PAGE_W, height: PAGE_H });
-
-  // 2. dynamic text
-  const v = values(data);
-
-  /* Academy certificate: "Safety Solution Pvt Ltd." ki jagah academy ka naam,
-     serif face me (data.providerSerif = true). */
-  const fields = tpl.fields.map(f => (
-    data.providerSerif && f.key === 'provider' ? { ...f, font: 'serifRegular' } : f
-  ));
-
-  if (tpl.rule && typeof page !== 'undefined') {
-    page.drawLine({
-      start: { x: tpl.rule.x1 * PAGE_W, y: PAGE_H - tpl.rule.top },
-      end: { x: tpl.rule.x2 * PAGE_W, y: PAGE_H - tpl.rule.top },
-      thickness: tpl.rule.thickness,
-      color: hex(tpl.rule.color),
-    });
-  }
-
-  for (const f of fields) {
-    const text = fieldText(f, v);
-    if (!text) continue;
-    const fnt = fonts[fontFor(f, text)] || fonts[f.font];
-    let size = f.size;
-    let w = fnt.widthOfTextAtSize(text, size);
-    if (w > f.maxW) {
-      size = fit(size, w, f.maxW, f.min);
-      w = fnt.widthOfTextAtSize(text, size);
+  const fonts = {};
+  for (const o of ops) {
+    if (o.d) {
+      page.drawSvgPath(o.d, { x: 0, y: PAGE_H, scale: K, color: hex(o.fill), opacity: o.opacity, borderWidth: 0 });
+    } else {
+      /* sirf istemal hone wale fonts, poore embed (subset se spacing kharab hoti thi) */
+      if (!fonts[o.font]) fonts[o.font] = await doc.embedFont(fontBytes(o.font), { subset: false });
+      page.drawText(o.text, { x: o.left, y: PAGE_H - o.base, size: o.size, font: fonts[o.font], color: hex(o.fill || o.color) });
     }
-    page.drawText(text, {
-      x: (PAGE_W - w) / 2,
-      y: PAGE_H - f.baseline,
-      size,
-      font: fnt,
-      color: hex(f.color),
-    });
   }
-
-  // 3. QR inside the template's own frame
-  /* QR plate: plain white square + thin frame drawn here, so nothing of the
-     background image shows behind the code (no white rectangle in the artwork). */
-  if (tpl.qr && tpl.qr.plate) {
-    const pl = tpl.qr.plate;
-    const px = tpl.qr.left, py = PAGE_H - (tpl.qr.top + tpl.qr.size);
-    const border = pl.border && pl.width ? { borderColor: hex(pl.border), borderWidth: pl.width } : {};
-    page.drawRectangle({
-      x: px, y: py, width: tpl.qr.size, height: tpl.qr.size,
-      color: hex(pl.fill), ...border,
-    });
-  }
-
-  if (data.qrDataUrl) {
-    const b64 = String(data.qrDataUrl).replace(/^data:image\/png;base64,/, '');
-    const qr = await doc.embedPng(Buffer.from(b64, 'base64'));
-    const q = tpl.qr;
-    page.drawRectangle({
-      x: q.left, y: PAGE_H - (q.top + q.size),
-      width: q.size, height: q.size, color: rgb(1, 1, 1),
-    });
-    page.drawImage(qr, {
-      x: q.left + q.pad,
-      y: PAGE_H - (q.top + q.size - q.pad),
-      width: q.size - q.pad * 2,
-      height: q.size - q.pad * 2,
-    });
-  }
-
   return Buffer.from(await doc.save());
 }
 
-/* ------------------------------------------------------------------ PNG ---- */
-
-/* A4 at 300 dpi = 2480 x 3508 px — print-sharp, never upscaled. */
-const PNG_SCALE = Number(process.env.CERT_PNG_SCALE || 4.1667);
-let pngReady = null;
-
-function pngFonts() {
-  if (pngReady) return pngReady;
-  const reg = (file, family) => {
-    const f = PImage.registerFont(path.join(FONT_DIR, file), family).loadSync();
-    if (f && f.font) f.font.getKerningValue = function () { return 0; };
-    return f;
-  };
-  reg(FONT_FILES.montRegular, 'MontRegular');
-  reg(FONT_FILES.montMedium, 'MontMedium');
-  reg(FONT_FILES.montSemiBold, 'MontSemiBold');
-  reg(FONT_FILES.montBold, 'MontBold');
-  reg(FONT_FILES.garamondBold, 'GaramondBold');
-  reg(FONT_FILES.garamondSemi, 'GaramondSemi');
-  reg(FONT_FILES.serifRegular, 'SerifRegular');
-  reg(FONT_FILES.serifBold, 'SerifBold');
-  reg(FONT_FILES.serifItalic, 'SerifItalic');
-  reg(FONT_FILES.arabic, 'ArabicRegular');
-  reg(FONT_FILES.arabicBold, 'ArabicBold');
-  pngReady = {
-    arabic: 'ArabicRegular', arabicBold: 'ArabicBold',
-    montRegular: 'MontRegular', montMedium: 'MontMedium', montSemiBold: 'MontSemiBold',
-    montBold: 'MontBold', garamondBold: 'GaramondBold', garamondSemi: 'GaramondSemi',
-    serifRegular: 'SerifRegular', serifBold: 'SerifBold', serifItalic: 'SerifItalic',
-  };
-  return pngReady;
+/* text -> glyph outlines, taake server par fonts install hona zaroori na ho */
+function toSvg(data) {
+  const { ops } = layout(data);
+  const body = ops.map((o) => {
+    if (o.d) return `<path transform="scale(${K})" d="${o.d}" fill="${o.fill}" fill-opacity="${o.opacity}"/>`;
+    const font = fk(o.font);
+    const s = o.size / font.unitsPerEm;
+    const run = font.layout(o.text);
+    let x = 0;
+    return run.glyphs.map((g, i) => {
+      const p = run.positions[i];
+      const out = `<path transform="matrix(${s} 0 0 ${-s} ${o.left + (x + p.xOffset) * s} ${o.base - p.yOffset * s})" d="${g.path.toSVG()}" fill="${o.color}"/>`;
+      x += p.xAdvance;
+      return out;
+    }).join('');
+  }).join('');
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${PAGE_W} ${PAGE_H}" width="${PAGE_W}" height="${PAGE_H}">${body}</svg>`;
 }
 
 async function buildPng(data) {
-  const tpl = templateOf(data.template);
-  const fams = pngFonts();
-  const S = PNG_SCALE;
-  const img = PImage.make(Math.round(PAGE_W * S), Math.round(PAGE_H * S));
-  const ctx = img.getContext('2d');
-
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, img.width, img.height);
-  const bg = await PImage.decodeJPEGFromStream(fs.createReadStream(path.join(ASSETS, tpl.bg)));
-  ctx.drawImage(bg, 0, 0, img.width, img.height);
-
-  const v = values(data);
-
-  /* Academy certificate: "Safety Solution Pvt Ltd." ki jagah academy ka naam,
-     serif face me (data.providerSerif = true). */
-  const fields = tpl.fields.map(f => (
-    data.providerSerif && f.key === 'provider' ? { ...f, font: 'serifRegular' } : f
-  ));
-
-  if (tpl.rule) {
-    ctx.strokeStyle = tpl.rule.color;
-    ctx.lineWidth = Math.max(1, tpl.rule.thickness * S);
-    ctx.beginPath();
-    ctx.moveTo(tpl.rule.x1 * PAGE_W * S, tpl.rule.top * S);
-    ctx.lineTo(tpl.rule.x2 * PAGE_W * S, tpl.rule.top * S);
-    ctx.stroke();
-  }
-
-  for (const f of fields) {
-    const text = fieldText(f, v);
-    if (!text) continue;
-    const family = fams[fontFor(f, text)] || fams[f.font];
-    let size = f.size * (4 / 3);          // pt -> px at 96 dpi
-    let w = 0;
-    try { ctx.font = `${size}px "${family}"`; w = ctx.measureText(text).width; } catch { w = 0; }
-    const maxW = f.maxW * S;
-    if (w && w > maxW) {
-      size = Math.max(f.min * (4 / 3), size * (maxW / w));
-    }
-    ctx.font = `${size}px "${family}"`;
-    ctx.fillStyle = f.color;
-    ctx.textAlign = 'center';
-    ctx.fillText(text, (PAGE_W * S) / 2, f.baseline * S);
-  }
-
-  if (data.qrDataUrl) {
-    const b64 = String(data.qrDataUrl).replace(/^data:image\/png;base64,/, '');
-    const qrf = await PImage.decodePNGFromStream(require('stream').Readable.from(Buffer.from(b64, 'base64')));
-    const q = tpl.qr;
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(q.left * S, q.top * S, q.size * S, q.size * S);
-    if (q.plate && q.plate.border) {
-      ctx.strokeStyle = q.plate.border; ctx.lineWidth = Math.max(1, (q.plate.width || 0.6) * S);
-      ctx.strokeRect(q.left * S, q.top * S, q.size * S, q.size * S);
-    }
-    /* contain-fit inside the box so nothing is ever clipped, then a 1-module
-       quiet zone of pure white all round — the scan target the artwork framed. */
-    const inner = q.size - q.pad * 2 + 0;
-    const qz = Math.max(1.6, inner * 0.035);
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect((q.left + q.pad) * S, (q.top + q.pad) * S, inner * S, inner * S);
-    ctx.drawImage(qrf, (q.left + q.pad + qz) * S, (q.top + q.pad + qz) * S, (inner - qz * 2) * S, (inner - qz * 2) * S);
-  }
-
-  const { PassThrough } = require('stream');
-  const out = new PassThrough();
-  const chunks = [];
-  out.on('data', (c) => chunks.push(c));
-  const done = new Promise((resolve, reject) => { out.on('end', resolve); out.on('error', reject); });
-  await PImage.encodePNGToStream(img, out);
-  await done;
-  return Buffer.concat(chunks);
+  return new Resvg(toSvg(data), { fitTo: { mode: 'width', value: PNG_W } }).render().asPng();
 }
 
 async function renderCertificate(data, { pdfPath, pngPath } = {}) {
-  const tpl = templateOf(data.template);
   const pdfBytes = await buildPdf(data);
-  let pngBytes = null;
-  if (pngPath) pngBytes = await buildPng(data);
+  const pngBytes = pngPath ? await buildPng(data) : null;
   if (pdfPath) { fs.mkdirSync(path.dirname(pdfPath), { recursive: true }); fs.writeFileSync(pdfPath, pdfBytes); }
-  if (pngPath && pngBytes) { fs.mkdirSync(path.dirname(pngPath), { recursive: true }); fs.writeFileSync(pngPath, pngBytes); }
-  return { engine: 'pdf-lib+pureimage', template: tpl.key, pdfBytes, pngBytes };
+  if (pngPath) { fs.mkdirSync(path.dirname(pngPath), { recursive: true }); fs.writeFileSync(pngPath, pngBytes); }
+  return { engine: 'pdf-lib+resvg', template: templateOf(data.template).key, pdfBytes, pngBytes };
 }
 
 function browserDiagnostics() {
-  return {
-    mode: 'pure-js',
-    engine: 'pdf-lib + @pdf-lib/fontkit + pureimage',
-    templates: Object.keys(TEMPLATES),
-    browserRequired: false,
-    note: 'PDF and PNG are built in plain JavaScript; no external process is run.',
-    nodeVersion: process.version,
-  };
+  return { mode: 'vector', engine: 'pdf-lib + resvg', templates: Object.keys(TEMPLATES), browserRequired: false, nodeVersion: process.version };
 }
 
-module.exports = { renderCertificate, buildPdf, buildPng, browserDiagnostics, FIELDS, TEMPLATES, templateOf };
+module.exports = { renderCertificate, buildPdf, buildPng, toSvg, browserDiagnostics, FIELDS: [], TEMPLATES, templateOf };

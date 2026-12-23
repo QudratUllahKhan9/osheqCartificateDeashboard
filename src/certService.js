@@ -5,8 +5,8 @@ const QRCode = require('qrcode');
 const { renderCertificate } = require('./render-pdf');
 
 const WORK = process.env.WORK_DIR || (process.env.VERCEL ? '/tmp/osheq-work' : path.join(__dirname, '..', 'work'));
-const PDF_DIR = path.join(WORK, 'pdf');
-const PNG_DIR = path.join(WORK, 'png');
+const PDF_DIR = path.join(WORK, 'pdf-v2');
+const PNG_DIR = path.join(WORK, 'png-v2');
 for (const d of [PDF_DIR, PNG_DIR]) if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
 
 /* Verify link — QR isi URL par jata hai. .env (BASE_DOMAIN / VERIFY_BASE_URL)
